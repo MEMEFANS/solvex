@@ -190,10 +190,10 @@
   .sx-mobile-chat-hidden { display:none; }
   /* 聊天已打开时，顶部"当前群"胶囊与聊天页头重复，隐藏上方那个 */
   body.sx-chat-focused .sx-mobile-group-control { display:none; }
-  /* 聊天全屏：输入框贴到手机屏幕底部 */
+  /* 聊天全屏：窗口高度扣除底部安全区，输入框紧贴可视底部（不再下沉过头） */
   body.sx-chat-focused .solvex-react .rx-page.sx-chat-page { padding:0; max-width:none; }
-  body.sx-chat-focused .sx-chat-window { height:100dvh; min-height:0; border:0; border-radius:0; box-shadow:none; }
-  .sx-chat-composer { padding:8px 13px calc(10px + env(safe-area-inset-bottom, 0px)); }
+  body.sx-chat-focused .sx-chat-window { height:calc(100dvh - env(safe-area-inset-bottom, 0px)); min-height:0; border:0; border-radius:0; box-shadow:none; }
+  .sx-chat-composer { padding:6px 13px 8px; }
   .sx-mobile-back { display:inline-flex; align-items:center; justify-content:center; width:30px; height:30px; flex-shrink:0; border:0; border-radius:8px; background:transparent; color:#707889; }
   .sx-mobile-back:hover { background:#e4e6eb; }
   .sx-chat-main:not(.sx-mobile-chat-hidden) { display:flex; }
