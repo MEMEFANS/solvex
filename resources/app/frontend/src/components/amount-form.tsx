@@ -12,7 +12,7 @@ import { number, toUnits, units } from '@/lib/utils';
 type Quote = { coins: string; ratePct: number; days: number; payout: string };
 const SOURCE_LABEL = { wallet_a: '主钱包', alpha: '蓄能额度', beta: '驱动额度' } as const;
 export function AmountForm({ mode = 'pool' }: { mode?: 'pool' | 'energy' | 'upgrade' }) {
-  const profile = useProfile(), plans = usePlans(), wallet = useWallet(), action = useAction();
+  const profile = useProfile(), plans = usePlans(), wallet = useWallet(), action = useAction(mode);
   const [amount, setAmount] = useState(''), [debounced, setDebounced] = useState('');
   const [source, setSource] = useState<'wallet_a' | 'alpha' | 'beta'>('wallet_a');
   const preparingRef = useRef(false);

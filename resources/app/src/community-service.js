@@ -105,6 +105,9 @@ export function createCommunityService({ database, clock = () => Date.now() }) {
       avatar: avatarUrl(member),
       body: deleted ? '' : row.body,
       kind: row.kind === 'red_packet' ? 'red_packet' : row.kind === 'image' ? 'image' : 'text',
+      // Early group inserts omitted payload_json. Keep that history visible
+      // with an explicit missing-image notice instead of a broken image tag.
+      ...(row.kind === 'image' ? { imageAvailable: Boolean(messageImage(row)) } : {}),
       refId: row.ref_id || '',
       deleted,
       createdAt: Number(row.created_at),
@@ -211,11 +214,13 @@ export function createCommunityService({ database, clock = () => Date.now() }) {
 
   // 图片消息原图读取：仅 visible 的图片消息可取，撤回后 404
   function getMessageImage(id) {
-    const row = database.getCommunityMessage(Number(id));
+    return messageImage(database.getCommunityMessage(Number(id)));
+  }
+  function messageImage(row) {
     if (!row || row.kind !== 'image' || row.status !== 'visible') return null;
     let payload = {};
     try { payload = JSON.parse(row.payload_json || '{}'); } catch { payload = {}; }
-    if (!payload.mime || !payload.data) return null;
+    if (!/^image\/(png|jpeg|webp)$/.test(payload.mime || '') || typeof payload.data !== 'string' || !payload.data) return null;
     return { mime: String(payload.mime), data: String(payload.data) };
   }
 

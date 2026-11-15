@@ -20,7 +20,7 @@ function fixture(run) {
   const db = wallet.database;
   const at = createATokenService({ database: db, walletService: wallet });
   const pending = createATokenPendingService({ aTokenService: at, database: db, clock: () => now });
-  const team = createATokenTeamService({ database: db, walletService: wallet, pendingService: pending });
+  const team = createATokenTeamService({ database: db, walletService: wallet, pendingService: pending, clock: () => now });
   const referrals = createReferralService({ database: db, walletService: wallet });
   const fund = (n, amount) => {
     wallet.ensureUser(user(n));
@@ -40,8 +40,12 @@ function fixture(run) {
     id: `node_${address}`, wallet: address, principalUnits: A(1000).toString(), yieldBps: 2500,
     startedAt: now, expiresAt: now + 30 * 86400000, status: 'active', settledAt: 0, pendingId: '', payload: {},
   });
+  const claimInterest = (address, units, id) => {
+    const row = pending.createReward({ wallet: address, bizType: 'node', bizId: id, periodKey: 'interest_' + now, amountUnits: units.toString(), availableAt: now, expiresAt: now + 86400000 });
+    return pending.claim(address, row.id);
+  };
   try {
-    run({ db, at, pending, team, referrals, wallet, fund, link, upgrade, perf, activate, now });
+    run({ db, at, pending, team, referrals, wallet, fund, link, upgrade, perf, activate, now, claimInterest });
   } finally {
     closeDatabase(root);
     fs.rmSync(root, { recursive: true, force: true });
@@ -96,7 +100,7 @@ fixture(({ team, fund, link, upgrade, perf }) => {
 });
 
 // 3) 级差 = 自己比例 − 直接下级比例；收益进待领取；幂等
-fixture(({ db, at, pending, team, fund, link, upgrade, perf, activate, now }) => {
+fixture(({ db, at, pending, team, fund, link, upgrade, perf, activate, now, claimInterest }) => {
   const grand = fund(1), parent = fund(2), child = fund(3);
   link(parent, grand);
   link(child, parent);
@@ -113,7 +117,7 @@ fixture(({ db, at, pending, team, fund, link, upgrade, perf, activate, now }) =>
 
   // parent(V1=5%) 对 child(V0) → 5%；grand(V2=10%) 对 parent(V1=5%) → 5%。
   // 2026-11-12：级差按矿池每日利息计提。
-  team.distributeNodeReward(child, A(1000), 'node_p3_diff', now);
+  claimInterest(child, A(1000), 'node_p3_diff');
   const parentRows = db.listATokenTeamRewards(parent, 50).filter(r => r.kind === 'node_level_diff');
   const grandRows = db.listATokenTeamRewards(grand, 50).filter(r => r.kind === 'node_level_diff');
   assert.equal(parentRows.length, 1);
@@ -145,7 +149,7 @@ fixture(({ db, at, pending, team, fund, link, upgrade, perf, activate, now }) =>
 });
 
 // 4) 平级 = 0；下级更高 = 0
-fixture(({ db, team, fund, link, upgrade, perf, activate, now }) => {
+fixture(({ db, team, fund, link, upgrade, perf, activate, now, claimInterest }) => {
   const grand = fund(1), parent = fund(2), child = fund(3);
   link(parent, grand);
   link(child, parent);
@@ -160,13 +164,13 @@ fixture(({ db, team, fund, link, upgrade, perf, activate, now }) => {
   team.snapshot(child);
   assert.equal(team.getLevel(parent), 2);
   assert.equal(team.getLevel(grand), 2);
-  team.distributeNodeReward(child, A(1000), 'node_p3_equal', now);
+  claimInterest(child, A(1000), 'node_p3_equal');
   const equalRows = db.listATokenTeamRewards(grand, 50).filter(r => r.kind === 'node_level_diff');
   assert.equal(equalRows.length, 0, '平级不发级差');
   console.log('  ✓ 平级为 0');
 });
 
-fixture(({ db, team, fund, link, upgrade, perf, activate, now }) => {
+fixture(({ db, team, fund, link, upgrade, perf, activate, now, claimInterest }) => {
   const grand = fund(1), parent = fund(2), child = fund(3);
   link(parent, grand);
   link(child, parent);
@@ -181,14 +185,14 @@ fixture(({ db, team, fund, link, upgrade, perf, activate, now }) => {
   team.snapshot(child);
   assert.equal(team.getLevel(grand), 1);
   assert.equal(team.getLevel(parent), 2);
-  team.distributeNodeReward(child, A(1000), 'node_p3_higher', now);
+  claimInterest(child, A(1000), 'node_p3_higher');
   const higherRows = db.listATokenTeamRewards(grand, 50).filter(r => r.kind === 'node_level_diff');
   assert.equal(higherRows.length, 0, '下级更高不发级差');
   console.log('  ✓ 下级更高为 0');
 });
 
 // 6) 无效会员（未持有矿池）不发动态收益：直推与级差都要在结算侧拦住
-fixture(({ db, at, pending, team, fund, link, upgrade, perf, activate, now }) => {
+fixture(({ db, at, pending, team, fund, link, upgrade, perf, activate, now, claimInterest }) => {
   const grand = fund(1), parent = fund(2), child = fund(3);
   link(parent, grand);
   link(child, parent);

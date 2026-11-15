@@ -27,6 +27,8 @@ try {
  groups.join(member,{number:g.number,invite:g.invite});
  const privateChat=groups.scoped(g.number,owner), publicChat=groups.scoped('100001',owner);
  const message=privateChat.service.postMessage(owner,{body:'私人消息',clientId:'message_private'});
+ const retried=privateChat.service.postMessage(owner,{body:'私人消息',clientId:'message_private'});
+ assert.equal(retried.message.id,message.message.id,'丢失响应后沿用 clientId 重试，必须返回原消息');
  assert.equal(privateChat.service.listMessages().messages.length,1);
  assert.equal(publicChat.service.listMessages().messages.length,0,'私人消息不能出现在总群');
  assert.equal(groups.scoped(g.number,member).group.invite,undefined,'成员不能读取群主邀请码');

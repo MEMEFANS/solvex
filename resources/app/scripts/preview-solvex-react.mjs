@@ -188,7 +188,9 @@ try {
     };
     for(const label of ['团队成员','团队收益','升级舱','邀请好友','交易返佣']) {
       await selectTeam(label);
-      assert.ok(await page.$eval('#tab-referrals',el=>el.textContent.length>60));
+      const content = { '团队成员':'直推成员', '团队收益':'团队收益', '升级舱':'管理升级舱', '邀请好友':'我的邀请链接', '交易返佣':'推荐奖励' }[label];
+      await waitText('#tab-referrals .rx-tab-body', content);
+      assert.equal(await page.$('#tab-referrals .rx-loading'), null, 'team tab finished loading: ' + label);
     }
     const confirm=async()=>{
       await page.waitForSelector('.ui-dialog[role=dialog]',{visible:true});
@@ -344,11 +346,12 @@ try {
     await waitText('.rx-pool-empty','你的第一份矿池');
     failProfile=true;profileDelay=0;
     await page.click('[aria-label="刷新当前页数据"]');
-    await waitText('.rx-error','模拟网络不可用');
-    assert.ok(await page.$('.rx-error button'),'network failure has a retry action');
+    await waitText('.rx-cache-notice','当前显示上次加载的内容');
+    assert.ok((await page.$eval('.rx-metrics',e=>e.textContent)).includes('777'), 'background failure keeps the last successful balance visible');
+    assert.ok(await page.$('.rx-cache-notice button'),'network failure has a retry action');
     failProfile=false;
-    await page.click('.rx-error button');
-    await page.waitForSelector('.rx-error',{hidden:true});
+    await page.click('.rx-cache-notice button');
+    await page.waitForSelector('.rx-cache-notice',{hidden:true});
     profileDelay=0;authenticated=false;
     await page.evaluate(()=>{
       window.currentWalletConnection=null;window.currentWalletProfile=null;

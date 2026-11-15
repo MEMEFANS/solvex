@@ -25,6 +25,8 @@
   let usersOffset = 0, usersTotal = 0, usersRequestSeq = 0, overviewRequestSeq = 0, depositsRequestSeq = 0, klineRequestSeq = 0;
   let adminGeneration = 0, userSearchTimer = null;
   const pendingReads = new Map();
+  const levelRequests = new Map(), levelBusy = new Set();
+  const levelLabel = value => Number(value) > 0 ? `V${Number(value)}` : '未达标';
   let blindboxSnapshot = null, blindboxRequestSeq = 0;
   let freeTradingEnabled = false;
 
@@ -80,6 +82,7 @@
     ++usersRequestSeq;
     clearTimeout(userSearchTimer);
     pendingReads.clear();
+    levelRequests.clear();
     if (supportBadgeTimer) clearInterval(supportBadgeTimer);
     supportBadgeTimer = null;
     deactivateSupport();
@@ -145,32 +148,42 @@
     byId('admin-users-prev').disabled = usersOffset === 0;
     byId('admin-users-next').disabled = usersOffset + items.length >= usersTotal;
     const levelColor = lv => lv >= 9 ? '#f06b78' : lv >= 7 ? '#f6c454' : lv >= 4 ? '#4fd1b5' : '#82908c';
-    const levelPill = lv => `<span style="padding:2px 8px;border-radius:10px;font-size:11px;background:${levelColor(lv)}22;color:${levelColor(lv)};border:1px solid ${levelColor(lv)}55;font-weight:700">A${lv}</span>`;
-    const levelOptions = (cur) => Array.from({length:10},(_,i)=>i+1).map(n=>`<option value="${n}" ${Number(cur)===n?'selected':''}>A${n}</option>`).join('');
+    const levelPill = lv => `<span style="padding:2px 8px;border-radius:10px;font-size:11px;background:${levelColor(lv)}22;color:${levelColor(lv)};border:1px solid ${levelColor(lv)}55;font-weight:700">${levelLabel(lv)}</span>`;
+    const levelOptions = user => `<option value="auto" ${user.levelMode !== 'manual' ? 'selected' : ''}>自动评定</option>` + Array.from({length:10},(_,i)=>i+1).map(n=>`<option value="${n}" ${user.levelMode === 'manual' && Number(user.manualVLevel)===n?'selected':''}>V${n}</option>`).join('');
     byId('admin-users-body').innerHTML = items.map(user => `<tr>
       <td data-label="钱包地址"><code>${esc(user.address)}</code></td>
-      <td data-label="等级">${levelPill(user.level || 1)}</td>
+      <td data-label="等级">${levelPill(user.level || 0)}<small class="admin-level-mode">${user.levelMode === 'manual' ? '后台设置' : '自动评定'}</small></td>
       <td data-label="用户类型"><span class="admin-status ${user.isRealUser ? 'good' : ''}">${user.isRealUser ? '真实充值用户' : '钱包用户'}</span></td>
       <td data-label="确认充值">${amount(user.confirmedDepositTotal)} USDT (${Number(user.confirmedDepositCount) || 0} 笔)</td>
       <td data-label="平台余额">${amount(user.platformUsdtBalance)} USDT</td>
       <td data-label="首次连接">${date(user.createdAt)}</td><td data-label="最近充值">${date(user.lastDepositAt)}</td>
-      <td data-label="操作" style="white-space:nowrap">
+      <td data-label="操作"><div class="admin-user-actions">
         <button type="button" class="admin-table-action" data-detail-btn="${esc(user.address)}">详情</button>
-        <select class="admin-level-select" data-level-wallet="${esc(user.address)}" style="height:30px;padding:0 6px;font-size:11px">${levelOptions(user.level || 1)}</select> <button type="button" class="admin-table-action" data-level-btn="${esc(user.address)}">设置</button>
-      </td>
+        <select class="admin-level-select" aria-label="用户 V 等级" data-level-wallet="${esc(user.address)}" ${levelBusy.has(user.address) ? 'disabled' : ''}>${levelOptions(user)}</select> <button type="button" class="admin-table-action" data-level-btn="${esc(user.address)}" ${levelBusy.has(user.address) ? 'disabled' : ''}>设置等级</button>
+      </div></td>
     </tr>`).join('') || emptyRow(8, '没有符合条件的用户');
     document.querySelectorAll('[data-detail-btn]').forEach(btn => btn.addEventListener('click', () => loadUserDetail(btn.dataset.detailBtn)));
     document.querySelectorAll('[data-level-btn]').forEach(btn => btn.addEventListener('click', async () => {
       const wallet = btn.dataset.levelBtn;
       const tr = btn.closest('tr');
       const select = tr && tr.querySelector('select[data-level-wallet]');
-      const level = select ? select.value : '1';
-      if (!await confirmDialog(`确认将用户 ${shortAddress(wallet)} 的等级设置为 A${level}？`)) return;
+      if (!select || levelBusy.has(wallet)) return;
+      const generation = adminGeneration, value = select.value;
+      const payload = value === 'auto' ? { mode:'auto' } : { mode:'manual', level:Number(value) };
+      const message = value === 'auto' ? `确认将用户 ${shortAddress(wallet)} 恢复为自动评定？等级将按升级舱与团队业绩计算。`
+        : `确认将用户 ${shortAddress(wallet)} 设置为 V${value}？\n设置后保持该等级，建群权限和后续团队级差按此生效；可随时恢复自动评定。`;
+      if (!await confirmDialog(message) || generation !== adminGeneration || levelBusy.has(wallet)) return;
+      const fingerprint = JSON.stringify(payload); let pending = levelRequests.get(wallet);
+      if (pending?.fingerprint !== fingerprint) { pending = { fingerprint, requestId:'v_level_' + crypto.randomUUID().replaceAll('-','') }; levelRequests.set(wallet,pending); }
+      levelBusy.add(wallet); btn.disabled = true; select.disabled = true;
       try {
-        await api(`/api/admin/users/${encodeURIComponent(wallet)}/level`, { method:'POST', body:JSON.stringify({ level: Number(level) }) });
-        toast(`✓ 已设置为 A${level}`);
-        await loadAll();
-      } catch (error) { toast(error.message); }
+        const result = await api(`/api/admin/users/${encodeURIComponent(wallet)}/level`, { method:'POST', body:JSON.stringify({ ...payload, requestId:pending.requestId }) });
+        if (generation !== adminGeneration) return;
+        levelRequests.delete(wallet);
+        toast(result.levelMode === 'manual' ? `✓ 已设置为 ${levelLabel(result.level)}` : `✓ 已恢复自动评定，当前${levelLabel(result.level)}`);
+        levelBusy.delete(wallet); await loadUsers();
+      } catch (error) { if (generation === adminGeneration) toast(error.message); }
+      finally { levelBusy.delete(wallet); btn.disabled = false; select.disabled = false; }
     }));
   }
 
@@ -269,7 +282,7 @@
     const teamStatsEditor = `
       <div class="admin-detail-section ats-editor${storedOv ? ' is-set' : ''}">
         ${subHead(storedOv ? `📊 团队展示数据 · 已手动设置（更新于 ${date(storedOv.updatedAt)}${storedOv.updatedBy ? ` · ${esc(storedOv.updatedBy)}` : ''}）` : '📊 团队展示数据（仅前端展示）')}
-        <p class="ats-tip">填写该地址页面要「显示的总人数」，保存后虚拟人数 = 设定值 − 当前真实值；该地址的真实上级打开团队页时，团队人数 / 团队业绩会按真实推荐链自动叠加，页面展示等级也会按虚拟业绩相应提升。仅用于前端展示，不影响手续费率、真实等级与分润等实际权益。</p>
+        <p class="ats-tip">填写该地址页面要「显示的总人数」，保存后虚拟人数 = 设定值 − 当前真实值；上级的团队展示数据按推荐链叠加。这里仅调整人数与业绩展示，不改变 V 等级或分润。修改等级请使用用户列表的 V 等级设置。</p>
         <div class="ats-grid">
           ${atsField('ats-direct', '直推人数', d.direct?.count, d.statsOverride?.real?.directCount)}
           ${atsField('ats-indirect', '间推人数', d.indirect?.count, d.statsOverride?.real?.indirectCount)}
@@ -356,7 +369,8 @@
         ${subHead('基本信息')}
         <div class="admin-detail-grid">
           <div><span>钱包地址</span><b><code>${esc(d.address)}</code></b></div>
-          <div><span>等级${Number(d.displayLevel) > Number(d.level || 0) ? '（真实 / 展示）' : ''}</span><b>A${d.level || 0}${Number(d.displayLevel) > Number(d.level || 0) ? ` <span style="color:#0e9c88">/ A${d.displayLevel}</span>` : ''}</b></div>
+          <div><span>V 等级</span><b>${levelLabel(d.level)} · ${d.levelMode === 'manual' ? '后台设置' : '自动评定'}</b></div>
+          <div><span>自动评定等级</span><b>${levelLabel(d.autoLevel)}</b></div>
           <div><span>USDT 余额</span><b>${amount(d.usdtBalance)} USDT</b></div>
           <div><span>SVX 余额</span><b>${amount(d.aixBalance)} SVX</b></div>
           <div><span>个人业绩</span><b>${amount(d.personalHeld)} SVX</b></div>
@@ -674,7 +688,7 @@
   document.querySelectorAll('[data-close-detail]').forEach(el => el.addEventListener('click', () => {
     byId('admin-user-detail-modal').hidden = true;
   }));
-  document.querySelectorAll('[data-open-funds]').forEach(button => button.addEventListener('click', () => window.open('/funds-admin.html', '_blank', 'noopener,noreferrer')));
+  document.querySelectorAll('[data-open-funds]').forEach(button => button.addEventListener('click', () => window.open('/funds-admin.html?v=20261115-admin-tools-1' + (button.dataset.openFunds === 'pools' ? '#pools' : ''), '_blank', 'noopener,noreferrer')));
   byId('admin-refresh').addEventListener('click', loadAll);
   byId('admin-user-search').addEventListener('input', () => {
     ++usersRequestSeq;
@@ -741,7 +755,7 @@
   document.querySelectorAll('[data-admin-page]').forEach(button => button.addEventListener('click', () => {
     navigate(button.dataset.adminPage);
     // mobile: 点菜单后自动收起侧栏
-    try { document.body.classList.remove('admin-nav-open'); } catch (_) {}
+    setNav(false);
   }));
   document.querySelectorAll('[data-jump-page]').forEach(button => button.addEventListener('click', () => navigate(button.dataset.jumpPage)));
 

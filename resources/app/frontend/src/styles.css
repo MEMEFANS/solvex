@@ -1,5 +1,5 @@
 @layer legacy, theme, base, components, utilities;
-@import "../../public/styles/critical.css" layer(legacy);
+@import "../../public/styles/react-shell.css" layer(legacy);
 @import "tailwindcss/theme.css" layer(theme);
 @import "tailwindcss/utilities.css" layer(utilities);
 @source "./";
@@ -277,3 +277,11 @@ body.solvex-react { background:var(--bg); color:var(--body); font:14px/1.5 "Inte
   .rx-dialog-title { font-size:19px; }.rx-dialog-description { font-size:13px; }.rx-gate { padding:40px 20px; }.rx-gate p { font-size:11px; }
 }
 @media(prefers-reduced-motion:reduce) { .solvex-react * { scroll-behavior:auto!important; animation-duration:0.01ms!important; transition-duration:0.01ms!important; } }
+
+/* First visit only; successful responses stay on screen during refresh. */
+.rx-loading.rx-page-skeleton { display:grid; justify-content:stretch; align-items:stretch; gap:12px; width:100%; max-width:960px; margin:0 auto; padding:28px 20px; }
+.rx-page-skeleton > span { display:block; height:18px; border-radius:10px; background:color-mix(in srgb, var(--muted-foreground, #65716d) 9%, transparent); }
+.rx-page-skeleton > span:first-child { width:38%; }
+.rx-page-skeleton > span:nth-child(2) { height:96px; }
+.rx-page-skeleton > span:last-child { width:72%; }
+.rx-cache-notice { display:flex; align-items:center; justify-content:space-between; gap:12px; margin:12px clamp(12px, 3vw, 36px) 0; color:var(--muted-foreground, #65716d); font-size:12px; }
