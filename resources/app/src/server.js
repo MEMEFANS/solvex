@@ -39,6 +39,7 @@ import { createCommunityService } from './community-service.js';
 import { createCommunityAdminService } from './community-admin-service.js';
 import { createCommunityApi } from './community-api.js';
 import { fetchFuturesCandles, fetchFuturesOrderBook, fetchFuturesPrices, fetchFuturesTickers, fetchFuturesTrades, fetchPublicCandles, fetchPublicOrderBook, fetchPublicPrices, fetchPublicTickers, fetchPublicTrades, marketFetch, subscribeFuturesPrices, subscribeFuturesTradePrices, subscribePublicPrices } from './market-data/public.js';
+import { fetchOnchainCandles, fetchOnchainTicker, fetchOnchainOrderBook, fetchOnchainTrades, fetchOnchainPrice, isOnchainToken } from './market-data/onchain.js';
 
 // ── 启动配置 ─────────────────────────────────────────────────────────────────
 const cfg = getConfig();
@@ -117,14 +118,24 @@ function catalogBinanceBase(coinInput, product) {
 // 平台现货现价适配：入参/出参均使用展示符号（NVDAUSDT），内部改拉股票现货交易对（NVDABUSDT）
 async function fetchCatalogSpotPrices(symbols, options = {}) {
   const displayByBinance = new Map();
-  const bases = (Array.isArray(symbols) ? symbols : [symbols]).map(s => {
+  const onchainTokens = [];
+  const bases = [];
+  for (const s of (Array.isArray(symbols) ? symbols : [symbols])) {
     const display = String(s || '').toUpperCase().replace(/USDT$/, '');
+    const token = marketCatalog.get(display);
+    if (token && isOnchainToken(token)) { onchainTokens.push(token); continue; }
     const base = catalogBinanceBase(display, 'spot');
     displayByBinance.set(`${base}USDT`, display);
-    return base;
-  });
-  const prices = await fetchPublicPrices(bases, options);
+    bases.push(base);
+  }
   const out = new Map();
+  const [prices] = await Promise.all([
+    bases.length ? fetchPublicPrices(bases, options) : Promise.resolve(new Map()),
+    ...onchainTokens.map(async (token) => {
+      try { out.set(`${token.symbol}USDT`, Number(await fetchOnchainPrice(token)) || 0); }
+      catch { /* 链上 RPC 不可用时跳过该代币，不影响其他币种 */ }
+    }),
+  ]);
   for (const [binanceSymbol, price] of prices) {
     const display = displayByBinance.get(binanceSymbol);
     out.set(display ? `${display}USDT` : binanceSymbol, price);
@@ -133,8 +144,14 @@ async function fetchCatalogSpotPrices(symbols, options = {}) {
 }
 // 平台现货 WS 适配：订阅股票真实交易对，回调里把 symbol 还原成展示符号
 function subscribeCatalogSpotPrices(displaySymbols, onPrice, onStatus) {
+  // 链上代币没有币安行情，必须排除，否则币安 WS 订阅会报错
+  const filtered = displaySymbols.filter(s => {
+    const display = String(s || '').toUpperCase().replace(/USDT$/, '');
+    const token = marketCatalog.get(display);
+    return !(token && isOnchainToken(token));
+  });
   const displayByBinance = new Map();
-  const bases = displaySymbols.map(s => {
+  const bases = filtered.map(s => {
     const display = String(s || '').toUpperCase().replace(/USDT$/, '');
     const base = catalogBinanceBase(display, 'spot');
     displayByBinance.set(`${base}USDT`, display);
@@ -535,11 +552,14 @@ if (TEAM_JOBS_ENABLED) {
 
 let platformSpotFeed = null;
 let platformRiskFeed = null;
+let platformOnchainTimer = null;
 function restartPlatformMarketFeeds() {
   platformSpotFeed?.unsubscribe?.();
   platformRiskFeed?.unsubscribe?.();
-  const spotSymbols = marketCatalog.symbols('spot');
-  const perpSymbols = marketCatalog.symbols('perp');
+  if (platformOnchainTimer) { clearInterval(platformOnchainTimer); platformOnchainTimer = null; }
+  // 链上代币不走币安 WS，spot/perp 订阅都只取币安数据源代币
+  const spotSymbols = marketCatalog.binanceSymbols('spot');
+  const perpSymbols = marketCatalog.binanceSymbols('perp');
   platformSpotFeed = spotSymbols.length ? subscribeCatalogSpotPrices(spotSymbols, (update) => {
     try { platformApi.updateMarket(update); }
     catch (error) { console.error('[平台风控]', error?.message || error); }
@@ -548,6 +568,20 @@ function restartPlatformMarketFeeds() {
     try { platformApi.updateMarket(update); }
     catch (error) { console.error('[平台合约风控]', error?.message || error); }
   }) : null;
+  // 链上代币（如 SVX）没有币安 WS，用 RPC 轮询现价喂给平台行情/风控
+  const onchainTokens = marketCatalog.onchainList('spot');
+  if (onchainTokens.length) {
+    platformOnchainTimer = setInterval(async () => {
+      for (const token of onchainTokens) {
+        try {
+          const price = Number(await fetchOnchainPrice(token));
+          if (!(price > 0)) continue;
+          platformApi.updateMarket({ product:'spot', symbol:`${token.symbol}USDT`, price, priceType:'trade', receivedAt:Date.now() });
+        } catch (e) { console.error('[平台链上行情]', token.symbol, e?.message || e); }
+      }
+    }, 15000);
+    platformOnchainTimer.unref?.();
+  }
 }
 restartPlatformMarketFeeds();
 
@@ -1034,6 +1068,13 @@ export const server = http.createServer(async (request, res) => {
         try {
           const body = await readBody(request);
           const symbol = String(body.symbol || '').trim().toUpperCase();
+          // 链上代币不走币安：跳过币安存在性校验（pairAddress/contractAddress 由 normalizeToken 校验）
+          if (String(body.klineSource || '').trim().toLowerCase() === 'onchain') {
+            const token = marketCatalog.upsert(body);
+            setPlatformSymbols(marketCatalog.symbols());
+            restartPlatformMarketFeeds();
+            return send(res, 200, { ok:true, token, tokens:marketCatalog.list({ includeDisabled:true }) });
+          }
           if (body.spot !== false) {
             const spot = await fetchPublicTickers([symbol]);
             if (!spot.some(item => item.symbol === symbol)) throw new Error(`${symbol}/USDT 币安现货市场不存在`);
@@ -1217,6 +1258,13 @@ export const server = http.createServer(async (request, res) => {
         const product = url.searchParams.get('product') === 'spot' ? 'spot' : 'perp';
         const coin = String(url.searchParams.get('symbol') || 'BTC').toUpperCase();
         const intervalSec = Number(url.searchParams.get('intervalSec')) || 3600;
+        const onchainToken = product === 'spot' ? marketCatalog.get(coin) : null;
+        if (onchainToken && isOnchainToken(onchainToken)) {
+          const candles = await fetchOnchainCandles(onchainToken, intervalSec, 300);
+          let markPrice = Number(candles.at(-1)?.close || 0);
+          if (!(markPrice > 0)) { try { markPrice = Number(await fetchOnchainPrice(onchainToken)) || 0; } catch {} }
+          return send(res, 200, { product, coin, candles, markPrice, priceSource:'onchain' });
+        }
         let candles;
         let priceSource = product;
         try {
@@ -1245,6 +1293,10 @@ export const server = http.createServer(async (request, res) => {
       try {
         const product = url.searchParams.get('product') === 'spot' ? 'spot' : 'perp';
         const symbol = String(url.searchParams.get('symbol') || 'BTC').toUpperCase();
+        const onchainToken = product === 'spot' ? marketCatalog.get(symbol) : null;
+        if (onchainToken && isOnchainToken(onchainToken)) {
+          return send(res, 200, fetchOnchainOrderBook(onchainToken));
+        }
         const base = catalogBinanceBase(symbol, product);
         const data = product === 'perp' ? await fetchFuturesOrderBook(base) : await fetchPublicOrderBook(base);
         return send(res, 200, { ...data, coin:`${symbol}USDT` });
@@ -1255,6 +1307,10 @@ export const server = http.createServer(async (request, res) => {
       try {
         const product = url.searchParams.get('product') === 'spot' ? 'spot' : 'perp';
         const symbol = String(url.searchParams.get('symbol') || 'BTC').toUpperCase();
+        const onchainToken = product === 'spot' ? marketCatalog.get(symbol) : null;
+        if (onchainToken && isOnchainToken(onchainToken)) {
+          return send(res, 200, await fetchOnchainTrades(onchainToken));
+        }
         const base = catalogBinanceBase(symbol, product);
         const data = product === 'perp' ? await fetchFuturesTrades(base) : await fetchPublicTrades(base);
         return send(res, 200, { ...data, coin:`${symbol}USDT` });
@@ -1265,17 +1321,25 @@ export const server = http.createServer(async (request, res) => {
       try {
         const product = url.searchParams.get('product') === 'spot' ? 'spot' : 'perp';
         const symbols = marketCatalog.symbols(product);
-        const bases = symbols.map(symbol => catalogBinanceBase(symbol, product));
-        const rawTickers = product === 'perp'
-          ? await fetchFuturesTickers(bases)
-          : await fetchPublicTickers(bases);
+        const onchainTokens = product === 'spot' ? marketCatalog.onchainList(product) : [];
+        const onchainSet = new Set(onchainTokens.map(t => t.symbol));
+        const binanceSymbols = symbols.filter(s => !onchainSet.has(s));
+        const bases = binanceSymbols.map(symbol => catalogBinanceBase(symbol, product));
+        const baseToDisplay = new Map(bases.map((base, i) => [base, binanceSymbols[i]]));
+        const [rawTickers, onchainTickers] = await Promise.all([
+          bases.length
+            ? (product === 'perp' ? fetchFuturesTickers(bases) : fetchPublicTickers(bases))
+            : Promise.resolve([]),
+          Promise.all(onchainTokens.map(async (token) => {
+            try { return await fetchOnchainTicker(token); } catch { return null; }
+          })),
+        ]);
         // 股票现货返回的 symbol 是币安基础资产（NVDAB），还原成展示符号（NVDA）
-        const baseToDisplay = new Map(bases.map((base, i) => [base, symbols[i]]));
         const tickers = rawTickers.map(row => {
           const display = baseToDisplay.get(row.symbol);
           return display && display !== row.symbol ? { ...row, symbol:display } : row;
         });
-        return send(res, 200, { product, tickers });
+        return send(res, 200, { product, tickers:[...tickers, ...onchainTickers.filter(Boolean)] });
       } catch (e) { return send(res, 502, { error:e?.message || String(e) }); }
     }
 
@@ -1285,9 +1349,12 @@ export const server = http.createServer(async (request, res) => {
         const rawProduct = String(url.searchParams.get('product') || '');
         const product = rawProduct === 'spot' ? 'spot' : 'perp';
         const symbols = (() => {
-          try { return marketCatalog.symbols(product); }
-          catch { return product === 'perp' ? ['BTC','ETH','SOL','BNB','XRP'] : ['BTC','ETH','SOL','BNB','XRP']; }
+          try { return marketCatalog.binanceSymbols(product); }
+          catch { return ['BTC','ETH','SOL','BNB','XRP']; }
         })();
+        const onchainTokens = product === 'spot'
+          ? (() => { try { return marketCatalog.onchainList(product); } catch { return []; } })()
+          : [];
         const subscriptions = [];
         let ended = false;
         const cleanup = () => {
@@ -1314,6 +1381,20 @@ export const server = http.createServer(async (request, res) => {
         try {
           subscriptions.push((product === 'perp' ? subscribeFuturesTradePrices : subscribeCatalogSpotPrices)(symbols, emit));
           if (product === 'perp') subscriptions.push(subscribeFuturesPrices(symbols, emit));
+          if (onchainTokens.length) {
+            const poll = async () => {
+              for (const token of onchainTokens) {
+                try {
+                  const price = Number(await fetchOnchainPrice(token));
+                  if (price > 0) emit({ product:'spot', symbol:`${token.symbol}USDT`, price, priceType:'trade', receivedAt:Date.now() });
+                } catch { /* 单个代币轮询失败不影响连接 */ }
+              }
+            };
+            poll();
+            const timer = setInterval(poll, 15000);
+            timer.unref?.();
+            subscriptions.push({ unsubscribe: () => clearInterval(timer) });
+          }
         } catch (err) {
           console.error('[market/stream] 订阅行情失败：', err?.message || err);
           try { res.write(`event: error\ndata: ${JSON.stringify({ message:'行情订阅初始化失败' })}\n\n`); } catch {}

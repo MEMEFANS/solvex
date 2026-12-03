@@ -27,8 +27,26 @@ const DEFAULT_STOCK_TOKENS = [
 
 const SYMBOL_PATTERN = /^[A-Z0-9]{2,12}$/;
 
-// 币安 CDN 图标：股票代币基础资产带 B 后缀（NVDAB/MUB/SNDKB/AMDB…）
+// 链上 DEX 代币（未上线币安）：K 线从链上池子 Swap 事件聚合，不走币安。
+// SVX = 平台自有代币在 BSC 的合约，与 WBNB 配对（flapsh DEX）。
+const DEFAULT_ONCHAIN_TOKENS = [
+  {
+    symbol: 'SVX', name: 'SVX', priceDecimals: 8, spot: true, perp: false,
+    category: 'crypto', klineSource: 'onchain', chainId: 56,
+    contractAddress: '0xd4ed8634e3f65465a85557458819287609297777',
+    pairAddress: '0x785dCbB245f6f8B5e21F83C8034B779A98B152a6',
+    quoteAddress: '0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c',
+    quoteSymbol: 'WBNB',
+  },
+];
+
+// 币安 CDN 图标：股票代币基础资产带 B 后缀（NVDAB/MUB/SNDKB/AMDB…）；
+// 链上代币不在币安 CDN，给一个始终可渲染的字母 SVG 占位图标。
 function tokenLogo(item) {
+  if (item.klineSource === 'onchain') {
+    const letter = encodeURIComponent(String(item.symbol || '?').charAt(0).toUpperCase());
+    return `data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='64' height='64'><rect width='64' height='64' rx='14' fill='%23f0b90b'/><text x='50%25' y='54%25' font-family='Arial,sans-serif' font-size='36' font-weight='700' fill='%23181a20' text-anchor='middle' dominant-baseline='middle'>${letter}</text></svg>`;
+  }
   return `https://bin.bnbstatic.com/static/assets/logos/${item.symbol}${item.category === 'stock' ? 'B' : ''}.png`;
 }
 
@@ -42,8 +60,20 @@ function normalizeToken(input = {}, existing = null) {
   const perp = input.perp === undefined ? (existing?.perp ?? true) : Boolean(input.perp);
   if (!spot && !perp) throw new Error('现货和合约至少启用一个');
   const category = String(input.category ?? existing?.category ?? 'crypto').trim().toLowerCase() === 'stock' ? 'stock' : 'crypto';
+  const klineSource = String(input.klineSource ?? existing?.klineSource ?? 'binance').trim().toLowerCase() === 'onchain' ? 'onchain' : 'binance';
+  const chainId = input.chainId ?? existing?.chainId;
+  const contractAddress = String(input.contractAddress ?? existing?.contractAddress ?? '').trim();
+  const pairAddress = String(input.pairAddress ?? existing?.pairAddress ?? '').trim();
+  const quoteAddress = String(input.quoteAddress ?? existing?.quoteAddress ?? '').trim();
+  const quoteSymbol = String(input.quoteSymbol ?? existing?.quoteSymbol ?? '').trim() || 'WBNB';
+  if (klineSource === 'onchain' && (!pairAddress || !contractAddress)) {
+    throw new Error('链上代币必须配置 pairAddress 与 contractAddress');
+  }
   return {
     symbol, name, priceDecimals, spot, perp, category,
+    klineSource,
+    chainId: chainId === undefined ? undefined : Number(chainId),
+    contractAddress, pairAddress, quoteAddress, quoteSymbol,
     enabled:input.enabled === undefined ? (existing?.enabled ?? true) : Boolean(input.enabled),
     createdAt:existing?.createdAt || new Date().toISOString(),
     updatedAt:new Date().toISOString(),
@@ -62,9 +92,9 @@ export function createMarketCatalog({ dataRoot = '.' } = {}) {
     removedDefaults = Array.isArray(parsed.removedDefaults)
       ? parsed.removedDefaults.map(s => String(s || '').trim().toUpperCase()).filter(Boolean)
       : [];
-    // 迁移：存量 market-tokens.json 自动补齐内置美股代币（不覆盖已有同名单、跳过已删除名单）
+    // 迁移：存量 market-tokens.json 自动补齐内置美股 + 链上代币（不覆盖已有同名单、跳过已删除名单）
     let migrated = false;
-    for (const def of DEFAULT_STOCK_TOKENS) {
+    for (const def of [...DEFAULT_STOCK_TOKENS, ...DEFAULT_ONCHAIN_TOKENS]) {
       if (!tokens.some(t => t.symbol === def.symbol) && !removedDefaults.includes(def.symbol)) {
         tokens.push(normalizeToken({ ...def }));
         migrated = true;
@@ -72,7 +102,7 @@ export function createMarketCatalog({ dataRoot = '.' } = {}) {
     }
     if (migrated) writeJsonAtomic(file, { version:1, tokens, removedDefaults });
   } else {
-    tokens = [...DEFAULT_TOKENS, ...DEFAULT_STOCK_TOKENS].map(item => normalizeToken(item));
+    tokens = [...DEFAULT_TOKENS, ...DEFAULT_STOCK_TOKENS, ...DEFAULT_ONCHAIN_TOKENS].map(item => normalizeToken(item));
     writeJsonAtomic(file, { version:1, tokens, removedDefaults });
   }
 
@@ -89,6 +119,16 @@ export function createMarketCatalog({ dataRoot = '.' } = {}) {
 
   function symbols(product = '') {
     return list({ product }).map(item => item.symbol);
+  }
+
+  // 仅币安数据源的代币（链上代币不走币安行情/订阅）
+  function binanceSymbols(product = '') {
+    return list({ product }).filter(item => item.klineSource !== 'onchain').map(item => item.symbol);
+  }
+
+  // 链上 DEX 代币
+  function onchainList(product = '') {
+    return list({ product }).filter(item => item.klineSource === 'onchain');
   }
 
   function upsert(input) {
@@ -118,8 +158,8 @@ export function createMarketCatalog({ dataRoot = '.' } = {}) {
     const index = tokens.findIndex(item => item.symbol === symbol);
     if (index < 0) throw new Error('代币不存在');
     const [token] = tokens.splice(index, 1);
-    // 内置股票被删后记录名单，防止重启迁移复活
-    if (DEFAULT_STOCK_TOKENS.some(d => d.symbol === symbol) && !removedDefaults.includes(symbol)) {
+    // 内置股票 / 链上代币被删后记录名单，防止重启迁移复活
+    if ([...DEFAULT_STOCK_TOKENS, ...DEFAULT_ONCHAIN_TOKENS].some(d => d.symbol === symbol) && !removedDefaults.includes(symbol)) {
       removedDefaults.push(symbol);
     }
     save();
@@ -132,7 +172,7 @@ export function createMarketCatalog({ dataRoot = '.' } = {}) {
     return token ? { ...token } : null;
   }
 
-  return { list, setEnabled, symbols, upsert, remove, get };
+  return { list, setEnabled, symbols, binanceSymbols, onchainList, upsert, remove, get };
 }
 
 // 美股代币在币安的真实交易对：现货 = {B}B+USDT（NVDABUSDT），合约 = {B}USDT（NVDAUSDT）
@@ -143,4 +183,4 @@ export function toBinanceMarketSymbol(symbol, product = 'spot') {
   return product === 'spot' ? `${base}BUSDT` : `${base}USDT`;
 }
 
-export { DEFAULT_TOKENS, DEFAULT_STOCK_TOKENS };
+export { DEFAULT_TOKENS, DEFAULT_STOCK_TOKENS, DEFAULT_ONCHAIN_TOKENS };
