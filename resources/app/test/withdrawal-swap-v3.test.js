@@ -62,7 +62,10 @@ const provider = {
     }
     throw new Error(`unexpected eth_call to ${to}`);
   },
-  async broadcastTransaction() { broadcastCount += 1; return {}; },
+  async broadcastTransaction() {
+    broadcastCount += 1;
+    return { async wait() { throw new Error('server response 403 Forbidden: full block scans disabled'); } };
+  },
   async getTransaction() { return broadcastCount ? {} : null; },
   async getTransactionReceipt() { return { status:1, blockNumber:100 }; },
   async getBlockNumber() { return 110; },
@@ -116,6 +119,9 @@ try {
   assert.equal(status.enabled, true);
   assert.equal(status.provider, 'pancake-v3');
   assert.deepEqual(status.feeTiers, [100, 500]);
+  assert.throws(() => createWithdrawalPayoutService({walletService, networks:[network],
+    withdrawalAddress:signerWallet.address, privateKey:signerWallet.privateKey,
+    enabled:true, requireSwap:true, swap:{...swap,enabled:false}}), /必须使用 USDC 闪兑/);
 
   const request = walletService.requestWithdrawal(userWallet.address, await signedWithdrawalBody(userWallet, {
     asset:'USDT', network:'bsc', amount:'10', requestId:'v3_swap_0001',

@@ -21,7 +21,16 @@ window.solvexWalletBridge = {
   config: () => walletConfig,
   address: () => connectedWalletAddress || window.currentWalletConnection?.address || '',
   ensureSession: trigger => ensurePlatformSession(trigger),
+  signMessage: text => signWithActiveWallet(text),
 };
+
+function activeConnector() { return window.WGWalletConnector; }
+
+// 用当前钱包 personal_sign 签名
+async function signWithActiveWallet(text) {
+  if (!connectedProvider) throw new Error('钱包未连接');
+  return connectedProvider.request({ method: 'personal_sign', params: [text, connectedWalletAddress] });
+}
 
 function walletWithTimeout(operation, timeoutMs, message) {
   let timer;
@@ -328,28 +337,7 @@ async function loadAccountUid() {
       el.textContent = uid;
       row.hidden = false;
     }
-    renderPartnerBadge(prof?.shareholder);
   } catch { /* 用户ID获取失败不阻塞页面 */ }
-}
-
-// 资产页合伙人档位徽章：500U 档金色、1,000U 档紫色；1,000U 档未开放时置灰并标注
-function renderPartnerBadge(overview) {
-  const host = $('account-partner-badge');
-  if (!host) return;
-  const member = overview?.member;
-  if (!member || member.status !== 'active') {
-    host.hidden = true;
-    host.textContent = '';
-    return;
-  }
-  const tier = (overview.tiers || []).find(item => item.key === member.tier) || {};
-  const enabled = tier.enabled !== false;
-  const label = member.tier === 't1000'
-    ? (enabled ? '合伙人 · 1,000U 档' : '合伙人 · 1,000U 档（未开放）')
-    : '合伙人 · 500U 档';
-  host.className = `partner-badge ${member.tier === 't1000' ? (enabled ? 't1000' : 't1000 locked') : 't500'}`;
-  host.textContent = label;
-  host.hidden = false;
 }
 
 // 复制用户ID（按钮文案短暂反馈，不弹 toast）
@@ -441,28 +429,28 @@ async function ensurePlatformSession(triggerButton = null, options = {}) {
     const loginAddress = connectedWalletAddress;
     const loginProvider = connectedProvider;
     const requireSameWallet = () => {
-      const live = window.WGWalletConnector?.getConnection?.();
+      const connector = activeConnector();
+      const live = connector?.getConnection?.();
       if (connectedWalletAddress.toLowerCase() !== loginAddress.toLowerCase()
         || connectedProvider !== loginProvider
-        || (window.WGWalletConnector?.getConnection && live?.address?.toLowerCase() !== loginAddress.toLowerCase())) throw new Error('钱包账户已切换，请重新验证');
+        || (connector?.getConnection && live?.address?.toLowerCase() !== loginAddress.toLowerCase())) throw new Error('钱包账户已切换，请重新验证');
     };
     let finishVerification;
     try {
       // 4. 第一步：登录签名（personal_sign 纯文本，钱包弹窗显示人类可读消息）
       console.log('[wallet] Step 1: login challenge + sign');
-      // 平台仅支持 BNB Smart Chain：签名前强制切到 chainId 56，
-      // 钱包签名弹窗即显示 BSC 网络，不会再显示 Ethereum。
       const requestId = globalThis.crypto?.randomUUID?.() || `login_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-      // Fetch the challenge while checking BSC, so network latency does not add to wallet latency.
+      // 签名前强制切到 BSC
+      const chainStep = walletWithTimeout(ensureBscChain(), 45000, '钱包确认超时，请检查钱包扩展后重试');
       const [loginChallenge] = await Promise.all([walletLoginRequest('/api/wallet/login-challenge', {
         method:'POST',
         body:JSON.stringify({ address:loginAddress, requestId }),
-      }, requireSameWallet), walletWithTimeout(ensureBscChain(), 45000, '钱包确认超时，请检查钱包扩展后重试')]);
+      }, requireSameWallet), chainStep]);
       requireSameWallet();
       const loginMessage = loginChallenge.message;
       const finishSignature = window.solvexPerformance?.start('wallet-signature');
       const loginSig = await walletWithTimeout(
-        loginProvider.request({ method:'personal_sign', params:[loginMessage, loginAddress] }),
+        signWithActiveWallet(loginMessage),
         60000, '钱包确认超时，请检查钱包扩展后重试').finally(finishSignature);
       finishVerification = window.solvexPerformance?.start('wallet-verification');
       requireSameWallet();
@@ -540,7 +528,7 @@ window.handlePlatformUnauthorized = handlePlatformUnauthorized;
 async function ensureBscChain() {
   const BSC_CHAIN_ID = 56;
   try {
-    await window.WGWalletConnector.switchChain(BSC_CHAIN_ID);
+    await activeConnector().switchChain(BSC_CHAIN_ID);
   } catch (error) {
     const code = Number(error?.code) || 0;
     const msg = String(error?.message || '');
@@ -569,7 +557,7 @@ async function connectWallet(triggerButton = null) {
   setWalletButton('选择钱包...');
   try {
     await prepareWalletConnector();
-    const connection = await window.WGWalletConnector.connect();
+    const connection = await activeConnector().connect();
     if (!connection) return null;
     renderWalletConnection(connection);
     // ensurePlatformSession 签名前会强制切换到 BNB Smart Chain（chainId 56），
@@ -595,7 +583,7 @@ async function connectWallet(triggerButton = null) {
 async function disconnectWallet() {
   closeWalletMenu();
   await walletApi('/api/wallet/logout', { method:'POST', body:'{}' }).catch(() => {});
-  await window.WGWalletConnector.disconnect().catch(() => {});
+  await activeConnector().disconnect().catch(() => {});
   renderWalletDisconnected();
 }
 
@@ -637,8 +625,9 @@ function waitForInjectedProvider(timeoutMs) {
       window.removeEventListener('ethereum#initialized', finish);
       resolve();
     };
-    if (window.ethereum) return finish();
-    timer = setInterval(() => { if (window.ethereum) finish(); }, 150);
+    const present = () => Boolean(window.ethereum);
+    if (present()) return finish();
+    timer = setInterval(() => { if (present()) finish(); }, 150);
     window.addEventListener('ethereum#initialized', finish, { once:true });
     deadlineTimer = setTimeout(finish, timeoutMs);
   });
@@ -649,10 +638,10 @@ function waitForInjectedProvider(timeoutMs) {
 async function restoreWithRetry() {
   const deadline = Date.now() + 3500;
   for (;;) {
-    const conn = await window.WGWalletConnector.restore().catch(() => null);
+    const conn = await activeConnector().restore().catch(() => null);
     if (conn) return conn;
     await waitForInjectedProvider(800);   // provider 未注入则等注入；已注入则立即返回
-    if (Date.now() >= deadline) return window.WGWalletConnector.restore().catch(() => null);
+    if (Date.now() >= deadline) return activeConnector().restore().catch(() => null);
     await new Promise(r => setTimeout(r, 250));   // 等冷启动账户就绪
   }
 }
@@ -661,9 +650,10 @@ async function prepareWalletConnector() {
   if (connectorReadyPromise) return connectorReadyPromise;
   connectorReadyPromise = (async () => {
   await waitForWalletConnector();
-  await window.WGWalletConnector.initialize(walletConfig || {});
+  const connector = activeConnector();
+  connector.initialize(walletConfig || {});
 
-  window.WGWalletConnector.onChange(async (connection) => {
+  connector.onChange(async (connection) => {
     if (connectorRestoring) {
       if (connectedWalletAddress && connection?.address?.toLowerCase() !== connectedWalletAddress.toLowerCase()) pendingWalletSwitch = connection;
       return;
@@ -700,7 +690,6 @@ function reportWalletLoginError(error) {
 }
 
 async function initializeWallet() {
-  // Deposit/withdrawal configuration is loaded when the account page is opened.
   await prepareWalletConnector();
 
   // 自动恢复连接：进入/刷新页面时用 eth_accounts 静默恢复账户（不弹授权窗口），
@@ -718,15 +707,16 @@ async function initializeWallet() {
       // 手机钱包重进站常要求重新 eth_requestAccounts 授权，不主动发起就会停在「未连接」且没有任何签名动作，
       // 用户会误以为钱包连不上。无 provider 的普通浏览器不触发，保持静默。
       await waitForInjectedProvider(2000);
-      if (window.ethereum?.request) {
-        let conn = await window.WGWalletConnector.connect().catch((err) => {
+      const providerReady = Boolean(window.ethereum?.request);
+      if (providerReady) {
+        let conn = await activeConnector().connect().catch((err) => {
           // -32002：钱包内已有一个待处理的连接请求，稍后重试一次
           if (Number(err?.code) === -32002) return 'retry';
           return null;
         });
         if (conn === 'retry') {
           await new Promise(r => setTimeout(r, 1200));
-          conn = await window.WGWalletConnector.connect().catch(() => null);
+          conn = await activeConnector().connect().catch(() => null);
         }
         if (conn) {
           renderWalletConnection(conn);

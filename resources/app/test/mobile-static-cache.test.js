@@ -13,7 +13,7 @@ vm.runInNewContext(fs.readFileSync(new URL('../public/sw.js',import.meta.url),'u
   location:{origin:'https://cache.test'},
   self:{addEventListener:(name,handler)=>handlers.set(name,handler)},
   caches:{open:async()=>cache,match:cache.match},
-  fetch:async()=>{++downloads;return new Response('fresh asset');},
+  fetch:async()=>{++downloads;return new Response('fresh asset',{headers:{'Content-Type':'text/javascript'}});},
 });
 async function request(url, method='GET') {
   const pending=[];
@@ -37,7 +37,7 @@ assert.equal(await (await request('/assets/preview.png')).text(),'old image');
 assert.equal(downloads,2,'Unversioned assets still refresh in the background');
 assert.equal(await entries.get('https://cache.test/assets/preview.png').clone().text(),'fresh asset');
 const immutable = '/app/assets/index-AbCd1234.js';
-entries.set('https://cache.test'+immutable,new Response('hashed build'));
+entries.set('https://cache.test'+immutable,new Response('hashed build',{headers:{'Content-Type':'text/javascript'}}));
 assert.equal(await (await request(immutable)).text(),'hashed build');
 assert.equal(downloads,2,'Content-hashed Vite assets are served from cache without any revalidation');
 assert.equal(await (await request('/app/assets/index-NewHa5h.js')).text(),'fresh asset');
@@ -79,3 +79,23 @@ recoveryEntries.set(poisonedUrl,new Response('<html>fallback</html>',{headers:{'
 assert.equal(await (await recoveredAsset(poisonedUrl)).text(),'export default "restored module"');
 assert.equal(recoveryFetches.length,4,'HTML cached as a module is discarded and the real module is fetched');
 console.log('PASS: cached CDN 404 retries bypass cache; recovered chunks cache correctly; HTML cannot poison the module cache');
+
+const jsonPoisonedUrl='https://cache.test/app/assets/account-json.js';
+recoveryEntries.set(jsonPoisonedUrl,new Response('{"error":"missing"}',{headers:{'Content-Type':'application/json'}}));
+assert.equal(await (await recoveredAsset(jsonPoisonedUrl)).text(),'export default "restored module"');
+assert.equal(recoveryFetches.length,6,'JSON cached as JavaScript is rejected');
+const cssHandlers=new Map(),cssEntries=new Map(),cssRequests=[];let cssAvailable=false;
+vm.runInNewContext(fs.readFileSync(new URL('../public/sw.js',import.meta.url),'utf8'),{
+ URL,Response,Date,setTimeout,location:{origin:'https://cache.test'},
+ self:{addEventListener:(name,handler)=>cssHandlers.set(name,handler)},
+ caches:{open:async()=>({match:async req=>cssEntries.get(req.url)?.clone(),put:async(req,res)=>cssEntries.set(req.url,res)})},
+ fetch:async req=>{const url=typeof req==='string'?req:req.url;cssRequests.push(url);return cssAvailable&&url.includes('__svx_asset_retry=')?new Response(':root{--solvex-legacy-ready:1}',{headers:{'Content-Type':'text/css; charset=utf-8'}}):new Response('{"error":"missing stylesheet"}',{headers:{'Content-Type':'application/json'}});}
+});
+const cssUrl='https://cache.test/app/assets/styles-cache.css';
+cssEntries.set(cssUrl,new Response('{"error":"old cache"}',{headers:{'Content-Type':'application/json'}}));
+async function requestCss(){const work=[];let response;cssHandlers.get('fetch')({request:{url:cssUrl,method:'GET',mode:'cors'},respondWith:p=>response=p,waitUntil:p=>work.push(p)});const result=await response;await Promise.all(work);return result;}
+assert.equal((await requestCss()).status,502);assert.equal(cssRequests.length,2);
+assert.equal(cssEntries.get(cssUrl).headers.get('Content-Type'),'application/json','Failed network responses never replace cache');
+cssAvailable=true;const css=await requestCss();assert.equal(css.status,200);assert(css.headers.get('Content-Type').startsWith('text/css'));assert.equal(cssRequests.length,4);
+assert.equal((await requestCss()).status,200);assert.equal(cssRequests.length,4,'Recovered stylesheet is reused without repeated downloads');
+console.log('PASS: invalid JSON CSS/JS is never served or cached as a valid module; correct CSS recovers and caches');

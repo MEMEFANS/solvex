@@ -1,5 +1,5 @@
 import { canRetainQueryData } from '@/lib/page-cache';
-import { useMemo, useState } from 'react';
+import { Fragment, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
@@ -7,17 +7,15 @@ import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
 import { Gate, PageHeading } from '@/components/common';
 import { useWallet } from '@/hooks/use-wallet';
-import { useProfile } from '@/hooks/use-profile';
 import { api, walletIdentity, walletSnapshot } from '@/lib/api';
 import { refreshAction } from '@/lib/action-refresh';
-import { formatDecimal, formatUnits, mulDecimal, sumDecimal, units } from '@/lib/utils';
+import { formatDecimal, mulDecimal, sumDecimal } from '@/lib/utils';
 import { depositUsdt, openUsdtWithdrawal } from '@/lib/wallet';
-import type { CapitalRow, PlatformProfile, RevenueReport, WalletConfig, WalletProfile } from '@/types';
+import type { CapitalRow, PlatformProfile, WalletConfig, WalletProfile } from '@/types';
 
-const NAMES: Record<string, string> = { USDT:'Tether', BTC:'Bitcoin', ETH:'Ethereum', BNB:'BNB', SOL:'Solana', XRP:'XRP', DOGE:'Dogecoin', A:'Solvex 平台原生代币', 'A-ALPHA':'矿池 / 能量 / 节点扣款', 'A-BETA':'协议驱动额度' };
-// 三种 SVX 分开显示：主钱包、蓄能额度（矿池/能量扣款）、驱动额度
-const disp = (symbol: string) => symbol === 'A' ? 'SVX' : symbol === 'A-ALPHA' ? 'SVX 蓄能额度' : symbol === 'A-BETA' ? 'SVX 驱动额度' : symbol;
-const logo = (symbol: string) => symbol.startsWith('A') ? '/assets/brand/logo.svg' : `/assets/tokens/${symbol.toLowerCase()}.png?v=20261111-domain-solvex-1`;
+const NAMES: Record<string, string> = { USDT:'Tether', BTC:'Bitcoin', ETH:'Ethereum', BNB:'BNB', SOL:'Solana', XRP:'XRP', DOGE:'Dogecoin' };
+const disp = (symbol: string) => symbol;
+const logo = (symbol: string) => `/assets/tokens/${symbol.toLowerCase()}.png?v=20261111-domain-solvex-1`;
 const shortAddr = (value?: string) => value && value.length > 12 ? `${value.slice(0, 6)}…${value.slice(-4)}` : value || '—';
 const money = (value?: string | number) => formatDecimal(value, 2);
 const signed = (value: string) => value.startsWith('-') ? value : '+' + value;
@@ -30,23 +28,17 @@ const time = (value?: number | string, short = false) => {
 };
 const STATUS: Record<string, string> = { pending_review:'正在提现', pending_funds:'正在提现', pending_auto:'自动出款中', processing:'准备出款', signed:'等待广播', broadcast:'链上确认中', payout_failed:'出款失败', paid:'已到账', rejected:'已驳回·已退款', refunded:'已退回', pending:'确认中', confirmed:'已入账', credited:'已入账', expired:'已过期', loss:'亏损' };
 const statusLabel = (status?: string) => STATUS[status || ''] || status || '处理中';
-const TYPE_LABEL: Record<string, string> = { spot_trade:'现货成交', perp_trade:'合约成交', liquidation:'强制平仓', funding:'资金费', stake:'质押', unstake:'赎回质押', strategy_balance_consolidated:'策略划转', internal_strategy_settle:'策略结算', ai_copy_start:'加入跟单', ai_copy_redeem:'跟单赎回', aix_trade:'SVX 交易', deposit:'充值', withdrawal:'提现' };
-// 钱包操作类流水（红包 / 额度买卖 / 盲盒），来自 a-token/fund-records
-interface FundRecord { id: string; kind: string; label: string; direction: 'in' | 'out' | 'onchain'; asset: string; amount: string; detail?: string; createdAt: number }
-const DIRECTION_LABEL: Record<string, string> = { in: '收入', out: '支出', onchain: '链上支付' };
+const LEVERAGE_STATUS: Record<string, string> = { active:'生效中', liquidated:'已强平', closed:'已关闭', none:'无' };
+const TYPE_LABEL: Record<string, string> = { spot_trade:'现货成交', perp_trade:'合约成交', liquidation:'强制平仓', funding:'资金费', stake:'质押', unstake:'赎回质押', strategy_balance_consolidated:'策略划转', internal_strategy_settle:'策略结算', ai_copy_start:'加入跟单', ai_copy_redeem:'跟单赎回', deposit:'充值', withdrawal:'提现' };
 
 function capitalView(item: CapitalRow) {
   const isFund = item.type === 'deposit' || item.type === 'withdrawal';
-  const isAix = item.type === 'aix_trade';
   const net = item.netPnl ?? (item.pnl != null ? sumDecimal([String(item.pnl), negate(String(item.fee || '0'))]) : null);
   let value = '—', positive = true;
   if (isFund) {
     value = item.amount != null ? signed(money(item.amount))
-      : item.size != null ? `${item.type === 'deposit' ? '+' : '−'}${formatDecimal(item.size, String(item.symbol || 'USDT').toUpperCase() === 'A' ? 2 : 6)} ${String(item.symbol || 'USDT').toUpperCase()}` : '—';
+      : item.size != null ? `${item.type === 'deposit' ? '+' : '−'}${formatDecimal(item.size, 6)} ${String(item.symbol || 'USDT').toUpperCase()}` : '—';
     positive = item.type === 'deposit';
-  } else if (isAix) {
-    value = item.size != null ? `${item.side === 'buy' ? '+' : '−'}${formatDecimal(item.size, 2)} SVX` : '—';
-    positive = item.side === 'buy';
   } else if (net != null) {
     value = signed(money(net)); positive = !String(net).startsWith('-');
   } else if (item.amount != null) {
@@ -55,10 +47,10 @@ function capitalView(item: CapitalRow) {
   return {
     typeLabel: TYPE_LABEL[item.type] || item.type || '账户变动',
     market: isFund ? String(item.symbol || 'USDT').toUpperCase() : item.symbol ? `${item.symbol}/USDT` : '—',
-    side: isFund ? (item.type === 'deposit' ? '充入' : '提出') : item.side === 'buy' ? (isAix ? '买入' : '买入/做多') : item.side === 'sell' ? (isAix ? '卖出' : '卖出/做空') : '—',
-    size: item.size == null ? '—' : formatDecimal(item.size, (isAix || String(item.symbol || '').toUpperCase() === 'A') ? 2 : 6),
-    price: item.price == null ? '—' : formatDecimal(item.price, isAix ? 6 : 2),
-    fee: item.fee == null || isFund ? '—' : `${formatDecimal(item.fee, 2)} ${isAix ? 'SVX' : 'USDT'}`,
+    side: isFund ? (item.type === 'deposit' ? '充入' : '提出') : item.side === 'buy' ? '买入/做多' : item.side === 'sell' ? '卖出/做空' : '—',
+    size: item.size == null ? '—' : formatDecimal(item.size, 6),
+    price: item.price == null ? '—' : formatDecimal(item.price, 2),
+    fee: item.fee == null || isFund ? '—' : `${formatDecimal(item.fee, 2)} USDT`,
     value, positive,
     status: isFund ? (item.type === 'deposit' ? '已到账' : statusLabel(item.status)) : item.liquidation ? '已强平' : '已完成',
   };
@@ -76,7 +68,7 @@ export default function AssetsPage() {
   const wallet = useWallet();
   const client = useQueryClient();
   const identity = walletIdentity();
-  const [view, setView] = useState<'balances' | 'records' | 'revenue'>('balances');
+  const [view, setView] = useState<'balances' | 'records'>('balances');
   const [query, setQuery] = useState('');
   const [hideZero, setHideZero] = useState(false);
   const [depositOpen, setDepositOpen] = useState(false);
@@ -85,48 +77,33 @@ export default function AssetsPage() {
   // 账户估值/资金记录来自交易账户接口 platform/profile；此前误接 a-token/profile，
   // 导致总资产估值、现货/合约/策略市值全部为 0（2026-11-12 修复）
   const platformQuery = useQuery({ queryKey: ['platform-profile', identity], queryFn: ({ signal }) => api<PlatformProfile>('platform/profile', { signal }), enabled: wallet.authenticated });
-  const aTokenProfileQuery = useProfile();
-  // 合伙人身份：股东接口返回 { member }，status=active 即已加入合伙人计划
-  const shareholderQuery = useQuery({ queryKey: ['ecosystem', 'shareholder', wallet.address, wallet.revision], queryFn: ({ signal }) => api<{ member?: { status?: string } | null }>('a-token/shareholder', { signal }), enabled: wallet.authenticated, refetchInterval: 60000 });
-  const isPartner = shareholderQuery.data?.member?.status === 'active';
-  const poolQuery = useQuery({ queryKey: ['svx-pool-price'], queryFn: () => api<{ priceUsdt?: string }>('a-token/pool', {}, false), staleTime: 60000 });
-  const revenueQuery = useQuery({ queryKey: ['svx-revenue', identity], queryFn: () => api<RevenueReport>('a-token/revenue?limit=200'), enabled: wallet.authenticated && view === 'revenue' });
-  const fundRecordsQuery = useQuery({ queryKey: ['svx-fund-records', identity], queryFn: () => api<{ records: FundRecord[] }>('a-token/fund-records?limit=100'), enabled: wallet.authenticated && view === 'records' });
   const walletProfile = walletQuery.data, platform = platformQuery.data, balances = walletProfile?.balances;
-  const markPrice = poolQuery.data?.priceUsdt || '0';
+  // 体验额度：有生效账户时才在 USDT 行下方展示（额度/权益/盈亏/状态）
+  const leverageCredit = walletProfile?.leverageCredit;
+  const showLeverage = Boolean(leverageCredit?.hasAccount);
+  const leveragePnlText = formatDecimal(leverageCredit?.pnl, 2);
+  const leveragePnlPositive = !leveragePnlText.startsWith('-');
+  const leveragePnlDisplay = leveragePnlPositive && !isZero(leveragePnlText) ? '+' + leveragePnlText : leveragePnlText;
   const loading = walletQuery.isLoading || platformQuery.isLoading;
-  const error = (!canRetainQueryData(walletQuery) && walletQuery.error) || (!canRetainQueryData(platformQuery) && platformQuery.error) || (!canRetainQueryData(aTokenProfileQuery) && aTokenProfileQuery.error);
-  const symbols = useMemo(() => {
-    const list = ['USDT', ...(platform?.symbols || []).filter(symbol => symbol !== 'USDT')];
-    if (!list.includes('A')) list.splice(1, 0, 'A');
-    // 紧跟在 SVX 后追加蓄能额度 / 驱动额度两行，方便一眼看清三个口袋
-    list.splice(list.indexOf('A') + 1, 0, 'A-ALPHA', 'A-BETA');
-    return [...new Set(list)];
-  }, [platform?.symbols]);
+  const error = (!canRetainQueryData(walletQuery) && walletQuery.error) || (!canRetainQueryData(platformQuery) && platformQuery.error);
+  const symbols = useMemo(() => ['USDT', ...(platform?.symbols || []).filter(symbol => symbol !== 'USDT')], [platform?.symbols]);
   const rows = useMemo(() => symbols.map(symbol => {
     const account = platform?.account || {};
     const isUsdt = symbol === 'USDT';
-    const zone = symbol === 'A-ALPHA' ? 'alpha' : symbol === 'A-BETA' ? 'beta' : null;
-    const available = isUsdt ? (account.availableMargin ?? balances?.USDT)
-      : zone ? units(aTokenProfileQuery.data?.zones?.[zone])
-      : symbol === 'A' ? (balances?.A ?? platform?.spot?.A) : platform?.spot?.[symbol];
-    const frozen = isUsdt ? account.reservedUsdt : zone ? undefined : platform?.spotFrozen?.[symbol];
-    // SVX 三种额度统一用 SVX 池价估值（A-ALPHA / A-BETA 不在行情表里）
-    const svxPrice = platform?.marketPrices?.A || markPrice || '0';
-    const price = isUsdt ? '1' : (symbol.startsWith('A') ? svxPrice : (platform?.marketPrices?.[symbol] || '0'));
+    const available = isUsdt ? (account.availableMargin ?? balances?.USDT) : platform?.spot?.[symbol];
+    const frozen = isUsdt ? account.reservedUsdt : platform?.spotFrozen?.[symbol];
+    const price = isUsdt ? '1' : (platform?.marketPrices?.[symbol] || '0');
     // 估值兜底：价格缺失时按 0 计算，避免整行显示成「—」；返回值保持原始数字串，交给 money() 统一格式化
     const valued = mulDecimal(available || '0', price || '0');
     const valuation = valued === '—' ? String(Number(available || 0) * Number(price || 0) || 0) : valued;
     return { symbol, available: formatDecimal(available, 2), frozen: formatDecimal(frozen, 2), total: formatDecimal(available, 2), valuation };
-  }), [symbols, platform, balances, markPrice, aTokenProfileQuery.data]);
-  const totalEquity = platform?.account?.totalEquity || mulDecimal(balances?.A || '0', platform?.marketPrices?.A || markPrice);
+  }), [symbols, platform, balances]);
+  const totalEquity = platform?.account?.totalEquity || '0';
   const parts = [
     { name:'可用资金', value: platform?.account?.availableMargin }, { name:'现货账户', value: platform?.account?.spotValue },
     { name:'合约账户', value: platform?.account?.positionEquity }, { name:'策略与跟单', value: platform?.account?.strategyValue },
-    { name:'质押账户', value: platform?.account?.stakingValue },
   ];
   const denominator = Math.max(...parts.map(item => Math.max(0, Number(item.value) || 0)), 0);
-  const sellQuota = aTokenProfileQuery.data?.sellQuota?.available;
   const visibleRows = rows.filter(item => {
     const keyword = query.trim().toUpperCase();
     return (!keyword || disp(item.symbol).includes(keyword) || item.symbol.includes(keyword) || (NAMES[item.symbol] || '').toUpperCase().includes(keyword)) && (!hideZero || !isZero(item.total));
@@ -135,24 +112,33 @@ export default function AssetsPage() {
   function openFunding() { setDepositOpen(true); }
   const renderActions = (symbol: string) => <>
     {symbol === 'USDT' && <><button onClick={openFunding}>充值</button><button onClick={() => { openUsdtWithdrawal().catch(error => toast.error(error instanceof Error ? error.message : '提现模块加载失败')); }}>提现</button></>}
-    {symbol === 'A' && <button onClick={() => { void window.switchTab('a-token-trade'); }}>SVX 交易</button>}
-    {symbol === 'A-ALPHA' && <button onClick={() => { void window.switchTab('earn'); }}>投入矿池</button>}
-    {symbol === 'A-BETA' && <button onClick={() => { window.earnSwitch?.('matchpool'); }}>驱动额度</button>}
-    {symbol !== 'USDT' && !symbol.startsWith('A') && <button onClick={() => { void window.openTradePage('spot', symbol); }}>交易</button>}
+    {symbol !== 'USDT' && <button onClick={() => { void window.openTradePage('spot', symbol); }}>交易</button>}
   </>;
+
+  const capital = platform?.capitalHistory || [], deposits = walletProfile?.deposits || [];
+  // Render each server-side withdrawal once, keyed by its immutable request id.
+  const withdrawals = useMemo(() => {
+    const seen = new Set<string>();
+    return (walletProfile?.withdrawals || []).filter(row => {
+      // Legacy records without an ID cannot safely be collapsed: two requests
+      // may share the same timestamp and amount.
+      if (!row.id) return true;
+      const key = String(row.id);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }, [walletProfile?.withdrawals]);
+  const rewards = walletProfile?.aiManagedRewards || [];
 
   if (!wallet.authenticated) return <div className="rx-page rx-stack"><PageHeading title="我的资产" subtitle="连接钱包后查看总资产、账户分布与资金记录。" /><Gate /></div>;
   if (error) return <div className="rx-error" role="alert"><span>{error.message}</span><Button variant="outline" size="sm" onClick={() => client.invalidateQueries()}>重试</Button></div>;
-
-  const capital = platform?.capitalHistory || [], deposits = walletProfile?.deposits || [], withdrawals = walletProfile?.withdrawals || [];
-  const rewards = walletProfile?.aiManagedRewards || [], revenue = revenueQuery.data;
-  const fundRecords = fundRecordsQuery.data?.records || [];
 
   return <div className="account-shell"><div id="account-content">
     <div id="assets-dashboard-view">
       <section className="assets-overview">
         <div className="assets-total">
-          <span className="assets-label">总资产估值{isPartner && <span className="assets-partner-badge">合伙人</span>}</span>
+          <span className="assets-label">总资产估值</span>
           <strong id="assets-total-equity"><span>{loading ? '—' : money(totalEquity)}</span> <small>USDT</small></strong>
           <span className="assets-subvalue">≈ ${loading ? '—' : money(totalEquity)}</span>
           <div className="assets-quick-actions">
@@ -176,7 +162,7 @@ export default function AssetsPage() {
 
       <section className="assets-main">
         <div className="assets-tabs" role="tablist">
-          {(['balances', 'records', 'revenue'] as const).map(item => <button key={item} className={view === item ? 'active' : ''} onClick={() => setView(item)}>{item === 'balances' ? '资产列表' : item === 'records' ? '资金记录' : 'SVX 收益'}</button>)}
+          {(['balances', 'records'] as const).map(item => <button key={item} className={view === item ? 'active' : ''} onClick={() => setView(item)}>{item === 'balances' ? '资产列表' : '资金记录'}</button>)}
         </div>
 
         {view === 'balances' && <div>
@@ -187,23 +173,38 @@ export default function AssetsPage() {
           <div className="assets-table-wrap">
             <table className="assets-table no-mobile-stack"><thead><tr><th>币种</th><th>总额</th><th>可用</th><th>冻结</th><th>USDT 估值</th><th>操作</th></tr></thead><tbody id="assets-table-body">
               {visibleRows.map(item => {
-                return <tr key={item.symbol}>
-                  <td><div className="assets-coin"><span className={'assets-coin-icon ' + item.symbol.toLowerCase()}><span className="assets-coin-fallback">{disp(item.symbol).slice(0, 1)}</span><img src={logo(item.symbol)} alt={disp(item.symbol)} loading="lazy" onError={event => { event.currentTarget.style.display = 'none'; }} /></span><span><b>{disp(item.symbol)}</b>{item.symbol === 'A' && <small style={{ display:'block', color:'#4d2ab0', fontSize:11, marginTop:2 }}>流通额度 {sellQuota ? formatDecimal(sellQuota, 2) : '—'}</small>}</span></div></td>
-                  <td><span className="assets-total-amount">{item.total}</span><small className="assets-mobile-valuation">≈ {money(item.valuation)} USDT</small></td>
-                  <td>{item.available}</td><td>{item.frozen}</td><td>{money(item.valuation)}</td>
-                  <td className="assets-row-actions">
-                    {renderActions(item.symbol)}
-                  </td>
-                </tr>;
+                return <Fragment key={item.symbol}>
+                  <tr>
+                    <td><div className="assets-coin"><span className={'assets-coin-icon ' + item.symbol.toLowerCase()}><span className="assets-coin-fallback">{disp(item.symbol).slice(0, 1)}</span><img src={logo(item.symbol)} alt={disp(item.symbol)} loading="lazy" onError={event => { event.currentTarget.style.display = 'none'; }} /></span><span><b>{disp(item.symbol)}</b></span></div></td>
+                    <td><span className="assets-total-amount">{item.total}</span><small className="assets-mobile-valuation">≈ {money(item.valuation)} USDT</small></td>
+                    <td>{item.available}</td><td>{item.frozen}</td><td>{money(item.valuation)}</td>
+                    <td className="assets-row-actions">
+                      {renderActions(item.symbol)}
+                    </td>
+                  </tr>
+                  {item.symbol === 'USDT' && showLeverage && <tr className="assets-leverage-row">
+                    <td><div className="assets-coin"><span className="assets-coin-icon usdt"><span className="assets-coin-fallback">额</span></span><span><b>体验额度</b><small>10× · 仅可提盈利 · 强平线 {money(leverageCredit?.liquidationBalance)} USDT</small></span></div></td>
+                    <td><span className="assets-total-amount">{money(leverageCredit?.creditLimit)}</span></td>
+                    <td>{money(leverageCredit?.availableCredit)}</td>
+                    <td>—</td>
+                    <td className={leveragePnlPositive ? 'up' : 'down'}>{leveragePnlDisplay}</td>
+                    <td>{LEVERAGE_STATUS[leverageCredit?.status || ''] || leverageCredit?.status || '-'}</td>
+                  </tr>}
+                </Fragment>;
               })}
               {!visibleRows.length && <tr><td colSpan={6} className="account-empty">{loading ? '正在读取资产' : '没有符合条件的资产'}</td></tr>}
             </tbody></table>
           </div>
           <div className="assets-mobile-list" aria-label="币种资产">
-            {visibleRows.map(item => <details className="assets-mobile-coin" key={item.symbol}>
-              <summary><span className="assets-coin"><span className={'assets-coin-icon ' + item.symbol.toLowerCase()}><img src={logo(item.symbol)} alt="" loading="lazy" onError={event => { event.currentTarget.style.display = 'none'; }} /></span><span><b>{disp(item.symbol)}</b></span></span><span className="assets-mobile-value"><strong>{item.total}</strong><small>≈ {money(item.valuation)} USDT</small></span><span className="assets-coin-chevron" aria-hidden="true">⌄</span></summary>
-              <div className="assets-mobile-coin-details"><dl><div><dt>可用余额</dt><dd>{item.available} {disp(item.symbol)}</dd></div><div><dt>冻结金额</dt><dd>{item.frozen} {disp(item.symbol)}</dd></div>{item.symbol === 'A' && <div><dt>流通额度</dt><dd>{sellQuota ? formatDecimal(sellQuota, 2) : '—'} SVX</dd></div>}</dl><div className="assets-mobile-coin-actions">{renderActions(item.symbol)}</div></div>
-            </details>)}
+            {visibleRows.map(item => <Fragment key={item.symbol}>
+              <details className="assets-mobile-coin">
+                <summary><span className="assets-coin"><span className={'assets-coin-icon ' + item.symbol.toLowerCase()}><img src={logo(item.symbol)} alt="" loading="lazy" onError={event => { event.currentTarget.style.display = 'none'; }} /></span><span><b>{disp(item.symbol)}</b></span></span><span className="assets-mobile-value"><strong>{item.total}</strong><small>≈ {money(item.valuation)} USDT</small></span><span className="assets-coin-chevron" aria-hidden="true">⌄</span></summary>
+                <div className="assets-mobile-coin-details"><dl><div><dt>可用余额</dt><dd>{item.available} {disp(item.symbol)}</dd></div><div><dt>冻结金额</dt><dd>{item.frozen} {disp(item.symbol)}</dd></div></dl><div className="assets-mobile-coin-actions">{renderActions(item.symbol)}</div></div>
+              </details>
+              {item.symbol === 'USDT' && showLeverage && <div className="assets-mobile-coin assets-leverage-row">
+                <div className="assets-mobile-coin-details" style={{ display:'block' }}><dl><div><dt>体验额度</dt><dd>{money(leverageCredit?.creditLimit)} USDT</dd></div><div><dt>剩余可用额度</dt><dd>{money(leverageCredit?.availableCredit)} USDT</dd></div><div><dt>当前权益</dt><dd>{money(leverageCredit?.equity)} USDT</dd></div><div><dt>盈亏</dt><dd className={leveragePnlPositive ? 'up' : 'down'}>{leveragePnlDisplay} USDT</dd></div><div><dt>强平线</dt><dd>{money(leverageCredit?.liquidationBalance)} USDT</dd></div><div><dt>提示</dt><dd>{leverageCredit?.liquidationPriceHint || '余额跌破强平线将强制平仓'}</dd></div><div><dt>状态</dt><dd>{LEVERAGE_STATUS[leverageCredit?.status || ''] || leverageCredit?.status || '-'}</dd></div></dl></div>
+              </div>}
+            </Fragment>)}
             {!visibleRows.length && <p className="account-empty">{loading ? '正在读取资产' : '没有符合条件的资产'}</p>}
           </div>
         </div>}
@@ -215,14 +216,6 @@ export default function AssetsPage() {
               {!capital.length && <tr><td colSpan={9} className="account-empty">暂无交易及账户流水</td></tr>}
             </tbody></table></div>
             <div className="rec-cards">{capital.map((item, index) => { const row = capitalView(item); return <RecordCard key={index} title={row.typeLabel} amount={row.value} positive={row.positive} meta={time(item.createdAt, true)} details={[['市场', row.market], ['方向', row.side], ['数量', row.size], ['状态', row.status]]} />; })}{!capital.length && <EmptyCard text="暂无交易及账户流水" />}</div>
-          </RecordBlock>
-
-          <RecordBlock title="红包 / 额度 / 盲盒">
-            <div className="account-history"><table><thead><tr><th>时间</th><th>类型</th><th>方向</th><th>数量</th><th>说明</th></tr></thead><tbody>
-              {fundRecords.map(row => <tr key={row.id}><td>{time(row.createdAt)}</td><td>{row.label}</td><td className={row.direction === 'out' ? 'down' : row.direction === 'in' ? 'up' : ''}>{DIRECTION_LABEL[row.direction] || row.direction}</td><td>{row.direction === 'out' ? '−' : row.direction === 'in' ? '+' : ''}{formatDecimal(row.amount, 2)} {row.asset}</td><td>{row.detail || '—'}</td></tr>)}
-              {!fundRecords.length && <tr><td colSpan={5} className="account-empty">{fundRecordsQuery.isLoading ? '正在读取' : '暂无红包、额度或盲盒流水'}</td></tr>}
-            </tbody></table></div>
-            <div className="rec-cards">{fundRecords.map(row => <RecordCard key={row.id} title={row.label} amount={(row.direction === 'out' ? '−' : row.direction === 'in' ? '+' : '') + formatDecimal(row.amount, 2) + ' ' + row.asset} positive={row.direction !== 'out'} meta={time(row.createdAt, true)} details={[['方向', DIRECTION_LABEL[row.direction] || row.direction], ['说明', row.detail || '—']]} />)}{!fundRecords.length && <EmptyCard text={fundRecordsQuery.isLoading ? '正在加载…' : '暂无红包、额度或盲盒流水'} />}</div>
           </RecordBlock>
 
           <RecordBlock title="跟单收益">
@@ -243,28 +236,10 @@ export default function AssetsPage() {
 
           <RecordBlock title="提现记录">
             <div className="account-history"><table><thead><tr><th>时间</th><th>网络</th><th>资产</th><th>数量</th><th>状态</th><th>交易哈希</th></tr></thead><tbody>
-              {withdrawals.map((row, index) => <tr key={index}><td>{time(row.createdAt)}</td><td>{row.networkName || row.network || '-'}</td><td>{row.asset}</td><td>{formatDecimal(row.amount, String(row.asset || 'USDT').toUpperCase() === 'A' ? 2 : 6)}</td><td><span className={'status-chip ' + row.status} title={row.reason}>{statusLabel(row.status)}</span></td><td>{row.txHash ? <a href={row.explorerUrl || '#'} target="_blank" rel="noopener" style={{ color:'#1c5cad' }}>{shortAddr(row.txHash)}</a> : '-'}</td></tr>)}
+              {withdrawals.map((row, index) => { const refunded = row.status === 'refunded' || row.status === 'rejected'; return <tr key={row.id || `${row.createdAt}:${row.amount}:${index}`}><td>{time(row.createdAt)}</td><td>{row.networkName || row.network || '-'}</td><td>{row.asset}</td><td className={refunded ? 'up' : 'down'}>{refunded ? '+' : '−'}{formatDecimal(row.amount, String(row.asset || 'USDT').toUpperCase() === 'A' ? 2 : 6)}</td><td><span className={'status-chip ' + row.status} title={row.reason}>{refunded ? '已退回（未出款）' : statusLabel(row.status)}</span></td><td>{row.txHash ? <a href={row.explorerUrl || '#'} target="_blank" rel="noopener" style={{ color:'#1c5cad' }}>{shortAddr(row.txHash)}</a> : refunded ? '未转出' : '-'}</td></tr>; })}
               {!withdrawals.length && <tr><td colSpan={6} className="account-empty">暂无提现记录</td></tr>}
             </tbody></table></div>
-            <div className="rec-cards">{withdrawals.map((row, index) => <RecordCard key={index} title="提现" amount={'−' + formatDecimal(row.amount, String(row.asset || 'USDT').toUpperCase() === 'A' ? 2 : 6) + ' ' + row.asset} positive={false} meta={time(row.createdAt, true)} details={[['网络', row.networkName || row.network || '-'], ['状态', statusLabel(row.status)], ['交易', row.txHash ? shortAddr(row.txHash) : '-']]} />)}{!withdrawals.length && <EmptyCard text="暂无提现记录" />}</div>
-          </RecordBlock>
-        </>}
-
-        {view === 'revenue' && <>
-          <RecordBlock title="SVX 收益汇总">
-            <div className="aix-revenue-summary">
-              {revenueQuery.isLoading ? '正在加载…' : <>
-                <div className="aix-rev-total"><span className="lbl">累计 SVX 收益</span><span className="val">{formatDecimal(revenue?.total, 2)}<small>SVX</small></span></div>
-                {[['昨日收益', 'yesterday'], ['能量释放', 'stake'], ['直推收益(10%)', 'direct'], ['间推/级差收益', 'team'], ['盲盒产出', 'blindbox']].map(([title, key]) => <div className="aix-rev-item" key={key}><div className="lbl">{title}</div><div className="val">{formatDecimal(revenue?.stats?.[key], 2)} <small>SVX</small></div></div>)}
-              </>}
-            </div>
-          </RecordBlock>
-          <RecordBlock title="收益明细">
-            <div className="account-history"><table><thead><tr><th>时间</th><th>收益类型</th><th>来源</th><th>比例</th><th>收益 (SVX)</th></tr></thead><tbody>
-              {(revenue?.list || []).map((row, index) => <tr key={index}><td>{time(row.createdAt)}</td><td>{row.label || row.kind || '—'}</td><td>{row.detail || '—'}</td><td>{row.rate || '—'}</td><td className="up">+{formatDecimal(row.amount, 2)} SVX</td></tr>)}
-              {!(revenue?.list || []).length && <tr><td colSpan={5} className="account-empty">暂无收益记录</td></tr>}
-            </tbody></table></div>
-            <div className="rec-cards">{(revenue?.list || []).map((row, index) => <RecordCard key={index} title={row.label || row.kind || '收益'} amount={'+' + formatDecimal(row.amount, 2) + ' SVX'} positive meta={time(row.createdAt, true)} details={[['来源', row.detail || '—'], ['比例', row.rate || '—']]} />)}{!(revenue?.list || []).length && <EmptyCard text={revenueQuery.isLoading ? '正在加载…' : '暂无收益记录'} />}</div>
+            <div className="rec-cards">{withdrawals.map((row, index) => { const refunded = row.status === 'refunded' || row.status === 'rejected'; return <RecordCard key={row.id || `${row.createdAt}:${row.amount}:${index}`} title={refunded ? '提现（已退回）' : `提现（${statusLabel(row.status)}）`} amount={(refunded ? '+' : '−') + formatDecimal(row.amount, String(row.asset || 'USDT').toUpperCase() === 'A' ? 2 : 6) + ' ' + row.asset} positive={refunded} meta={time(row.createdAt, true)} details={[['网络', row.networkName || row.network || '-'], ['状态', refunded ? '已退回，未发生链上出款' : statusLabel(row.status)], ['申请编号', row.id || '—'], ['交易', row.txHash ? shortAddr(row.txHash) : '未转出']]} />; })}{!withdrawals.length && <EmptyCard text="暂无提现记录" />}</div>
           </RecordBlock>
         </>}
       </section>
@@ -279,7 +254,8 @@ function DepositPanel({ onClose }: { onClose: () => void }) {
   const configQuery = useQuery({ queryKey: ['wallet-config'], queryFn: () => api<WalletConfig>('wallet/config', {}, false), staleTime: 60000 });
   const config = configQuery.data;
   const [networkId, setNetworkId] = useState('');
-  const network = config?.networks?.find(item => item.id === (networkId || 'bsc')) || config?.networks?.[0];
+  const network = config?.networks?.find(item => item.id === (networkId || config?.depositNetwork))
+    || config?.networks?.[0];
   const [amount, setAmount] = useState('');
   const [status, setStatus] = useState('');
   const [busy, setBusy] = useState(false);

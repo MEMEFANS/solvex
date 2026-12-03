@@ -507,6 +507,7 @@
         if (page === 'tokens') renderTokens(); else renderStocks();
       } else if (page === 'community-admin') await window.AdminCommunityAdmin?.load();
       else if (page === 'devices') await window.AdminDevices?.load();
+      else if (page === 'leverage-credit') await window.AdminLeverageCredit?.load();
       else if (page === 'a-kline') await loadAKline();
       else if (page === 'a-token-balance') { await loadFreeTrading(); }
       else if (page === 'blindbox') await loadBlindbox();
@@ -548,7 +549,7 @@
     ++usersRequestSeq;
     clearTimeout(userSearchTimer);
     currentPage = page;
-    const titles = { overview:'首页总览', users:'用户管理', devices:'设备管理', deposits:'充值记录', tokens:'代币管理', stocks:'股票管理', mall:'商城商户审核', support:'在线客服', 'community-admin':'群聊管理', 'a-kline':'SVX 行情调控', 'a-token-balance':'SVX 代币管理', blindbox:'盲盒概率', announcement:'平台公告' };
+    const titles = { overview:'首页总览', users:'用户管理', devices:'设备管理', 'leverage-credit':'体验额度', deposits:'充值记录', tokens:'代币管理', stocks:'股票管理', mall:'商城商户审核', support:'在线客服', 'community-admin':'群聊管理', 'a-kline':'SVX 行情调控', 'a-token-balance':'SVX 代币管理', blindbox:'盲盒概率', announcement:'平台公告' };
     document.querySelectorAll('[data-admin-page]').forEach(button => button.classList.toggle('active', button.dataset.adminPage === page));
     document.querySelectorAll('[data-admin-panel]').forEach(panel => panel.classList.toggle('active', panel.dataset.adminPanel === page));
     byId('admin-page-title').textContent = titles[page] || '管理后台';
@@ -688,7 +689,7 @@
   document.querySelectorAll('[data-close-detail]').forEach(el => el.addEventListener('click', () => {
     byId('admin-user-detail-modal').hidden = true;
   }));
-  document.querySelectorAll('[data-open-funds]').forEach(button => button.addEventListener('click', () => window.open('/funds-admin.html?v=20261115-admin-tools-1' + (button.dataset.openFunds === 'pools' ? '#pools' : ''), '_blank', 'noopener,noreferrer')));
+  document.querySelectorAll('[data-open-funds]').forEach(button => button.addEventListener('click', () => window.open('/funds-admin.html?v=20261119-studio-report-1' + (['pools','studio'].includes(button.dataset.openFunds) ? '#' + button.dataset.openFunds : ''), '_blank', 'noopener,noreferrer')));
   byId('admin-refresh').addEventListener('click', loadAll);
   byId('admin-user-search').addEventListener('input', () => {
     ++usersRequestSeq;
@@ -1012,14 +1013,20 @@
     const modes = [['daily','🎯 每天涨跌固定','#f6c454'],['sideways','〰 基本走平','#50d2c2'],['up','📈 慢慢涨','#50d2a8'],['down','📉 慢慢跌','#f26c78'],['manual','⏸ 价格固定不动','#81918e']];
     const modeDesc = {
       daily: '每天按下方“每天涨跌多少 %”缓慢走完，过程中只保留小幅波动，第二天北京时间 00:00 自动重新开始。',
+      scheduled: '从保存时的当前报价出发，用完整24小时到达目标价；到达后保持目标价，不自动复利。前台标记为平台报价走势。',
       sideways: '价格小幅波动，总体基本走平。',
       up: '价格缓慢上涨（约每分钟 +0.08%），K 线自动生成。',
       down: '价格缓慢下跌（约每分钟 -0.08%），K 线自动生成。',
-      manual: '价格完全固定不动，K 线停止推进。点“重置开盘”后会自动切到这个模式。',
+      manual: '报价保持当前价格，K线按时间横向延伸。点“重置开盘”后会自动切到这个模式。',
     };
     const tip = (html) => `<div style="font-size:12px;color:#5b6b66;margin:6px 0 10px">${html}</div>`;
     const stat = (label, value, color) => `<div class="admin-a-stat"><small>${esc(label)}</small><b style="color:${color}">${esc(value)}</b></div>`;
     const pct = Number(settings.dailyChangePct ?? 1);
+    const target = s.targetProgress;
+    const targetTime = value => new Date(Number(value) * 1000).toLocaleString('zh-CN', {timeZone:'Asia/Shanghai',hour12:false});
+    const targetLine = mode === 'scheduled' && target
+      ? `起点 $${Number(target.startPrice).toFixed(6)} → 目标 $${Number(target.targetPrice).toFixed(6)}；进度 ${Number(target.progressPct).toFixed(2)}%${target.completed ? '（已完成，保持目标价）' : ''}。<br>开始：${targetTime(target.startTimeS)}；完成：${targetTime(target.endTimeS)}（北京时间）`
+      : '当前未运行24小时目标计划；保存目标前，继续使用当前行情模式。';
     const dp = s.dailyProgress || null;
     const dailyLine = dp ? (dp.fixed
       ? tip(`🎯 阶梯恒定价：今日全天恒定 <b style="color:#0e9c88">$${Number(dp.targetEodPrice).toFixed(4)}</b>（锚定 $${Number(dp.startPrice).toFixed(4)} ${pct >= 0 ? '+' : ''}${pct}%），每天北京时间 00:00 跳到下一档价位`)
@@ -1030,6 +1037,15 @@
         ${stat('今日成交量 (SVX)', aFmt(pool.todayVolumeA, 0), '#8a7dff')}
         ${stat('今日成交额 (U)', aFmt(pool.todayVolumeUsdt, 2), '#f6c454')}
         ${stat('分红池 (SVX)', aFmt(pool.dividendPool, 0), '#50d2a8')}
+      </div>
+      <div class="admin-a-card">
+        <h3>🎯 24小时目标报价</h3>
+        ${tip('输入目标价格后，从当前报价缓慢推进，完整24小时到达目标价，到达后保持。报价K线只记录已经走过的时间，不预画未来，不生成成交量。重新保存会从当时当前价重新开始24小时。')}
+        ${tip(targetLine)}
+        <div class="admin-a-form-grid">
+          <label>目标价格 (USDT，最多6位小数)<input id="a-target-price" type="number" min="0.0001" step="0.000001" value="${Number(target?.targetPrice || pool.priceUsdt || 0.1)}"></label>
+          <label style="align-self:flex-end">${aBtn('启动24小时报价计划', {id:'a-save-target'})}</label>
+        </div>
       </div>
       <div class="admin-a-card">
         <h3>📈 行情模式（点一下立即生效）</h3>
@@ -1090,6 +1106,14 @@
     // 绑定 kline 事件
     root.querySelectorAll('.admin-a-mode').forEach(b=>{b.addEventListener('click',async()=>{try{await aApi('/kline/mode',{method:'POST',body:JSON.stringify({mode:b.dataset.mode})});toast('已切换 '+b.textContent);await loadAKline();}catch(e){toast(e.message);}});});
     const $id = (id)=>document.getElementById(id);
+    $id('a-save-target')?.addEventListener('click', async () => {
+      const button = $id('a-save-target'), value = $id('a-target-price').value.trim();
+      if (!/^\d+(?:\.\d{1,6})?$/.test(value) || !(Number(value) >= 0.0001)) return toast('请输入不少于0.0001、最多6位小数的目标报价');
+      if (!await confirmDialog(`当前报价 $${Number(pool.priceUsdt).toFixed(6)} → 目标 $${Number(value).toFixed(6)}，将在保存后24小时内逐步完成，到达后保持。该报价会用于平台交易，确认启动？`)) return;
+      button.disabled = true;
+      try { await aApi('/kline/target', {method:'POST',body:JSON.stringify({targetPrice:value})}); toast('24小时目标报价计划已启动'); await loadAKline(); }
+      catch (error) { toast(error.message); button.disabled = false; }
+    });
     const aSetBtn = (id, label, ok=true) => { const el=$id(id); if(!el)return; const t=el.textContent; el.disabled=true; el.textContent=label; setTimeout(()=>{el.textContent=t; el.disabled=false;}, 1500); if(ok)toast(label); };
     $id('a-save-mode')?.addEventListener('click', async ()=>{ try{await aApi('/kline/mode',{method:'POST',body:JSON.stringify({dailyChangePct: Number($id('a-daily-pct').value ?? 1), volatility: Number($id('a-vol').value || 1)})}); aSetBtn('a-save-mode','✓ 已保存'); await loadAKline(); }catch(e){toast(e.message);}});
     $id('a-reset-open')?.addEventListener('click', async ()=>{ try{const p=Number($id('a-reset-price').value); if(!(p>0)){toast('请输入正确的开盘价');return;} if(!await confirmDialog(`⚠ 将清空全部历史 K 线，从 $${p} 重新开始，并把价格固定在 $${p}（模式切为“价格固定不动”）。确定？`))return; await aApi('/kline/rebuild',{method:'POST',body:JSON.stringify({basePrice:p})}); await aApi('/kline/mode',{method:'POST',body:JSON.stringify({mode:'manual'})}); aSetBtn('a-reset-open',`✓ 已重置到 $${p} 并固定`); await loadAKline(); }catch(e){toast(e.message);}});

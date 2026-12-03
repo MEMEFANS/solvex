@@ -1,7 +1,10 @@
 import crypto from 'node:crypto';
 import { formatUnits } from 'ethers';
 import { A_TOKEN_DECIMALS, USDT_DECIMALS } from './a-token-service.js';
-import { BUY_FEE_BPS, SELL_FEE_BPS } from './a-token-shareholder-service.js';
+
+// 买卖手续费率（原股东服务常量，玩法下线后就地定义）
+const BUY_FEE_BPS = 0n;    // 买入 0 手续费
+const SELL_FEE_BPS = 500n; // 卖方手续费 5%
 
 // 卖出最低门槛：1 SVX（买入不限制）
 // 2026-11-03 用户要求：涡轮产出的币不再 100 个起卖，1 个即可挂卖
@@ -468,14 +471,11 @@ export function createATokenOrderService({ aTokenService, database, teamService,
     catch (e) { console.error(`[交易] ${bWallet} 驱动额度累加失败:`, e?.message || e); }
     // 2) 卖家收全额 USDT（手续费改扣 SVX，不再从 USDT 中扣）
     at.creditUsdt(sWallet, sellerNet);
-    // 3) 卖出手续费（SVX）50% 销毁 + 50% 进股东池
+    // 3) 卖出手续费（SVX）全额销毁（股东池玩法已下线，2026-12-01）
     try {
-      if (sellFeeA > 0n) shareholderService?.recordFee({ source: 'sell_fee', refId: `${groupId}:sell`, wallet: sWallet, svxUnits: sellFeeA.toString(), payload: { orderId: sellRaw.id, asset: 'A' } });
-      if (!shareholderService && sellFeeA > 0n) {
-        console.error(`[交易] 股东池服务缺失，本次卖出手续费未入账 groupId=${groupId} sell=${sellFeeA}`);
-      }
+      if (sellFeeA > 0n) at.burn(sellFeeA, 'trade_fee', '卖出交易手续费全额销毁');
     } catch (e) {
-      console.error(`[交易] 手续费入股东池失败 groupId=${groupId}:`, e?.message || e);
+      console.error(`[交易] 卖出手续费销毁失败 groupId=${groupId}:`, e?.message || e);
     }
     // 4) 成交量统计
     at.addVolume(aFill, usdtFill);
@@ -497,7 +497,7 @@ export function createATokenOrderService({ aTokenService, database, teamService,
       sizeUnits: aFill.toString(),
       amountUsdtUnits: usdtFill.toString(),
       feeUnits: sellFeeA.toString(),
-      burnUnits: '0',
+      burnUnits: sellFeeA.toString(),
       dividendUnits: '0',
       createdAt: now,
       payload: { source: 'p2p_match', matchGroupId: groupId, orderId: sellRaw.id, counterOrderId: buyRaw.id, priceUsdt: priceStr, feeAsset: 'SVX', netUsdtUnits: sellerNet.toString() },

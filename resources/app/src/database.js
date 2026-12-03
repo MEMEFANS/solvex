@@ -1326,6 +1326,26 @@ export function openDatabase(dataRoot) {
       ON mall_reviews(product_id, created_at DESC);
     CREATE INDEX IF NOT EXISTS mall_reviews_buyer_idx
       ON mall_reviews(buyer_wallet, created_at DESC);
+
+    -- 体验额度账户（存入代币得 10 倍 USDT 交易额度，只能提盈利）。
+    -- 额度独立记账，不修改 wallet_users.balances_json 中的真实 USDT 余额。
+    CREATE TABLE IF NOT EXISTS leverage_accounts (
+      id TEXT PRIMARY KEY,
+      wallet TEXT NOT NULL COLLATE NOCASE,
+      token_mint TEXT NOT NULL DEFAULT '',
+      deposited_units TEXT NOT NULL DEFAULT '0',
+      deposit_value_units TEXT NOT NULL DEFAULT '0',
+      credit_limit_units TEXT NOT NULL DEFAULT '0',
+      equity_units TEXT NOT NULL DEFAULT '0',
+      status TEXT NOT NULL DEFAULT 'active',
+      note TEXT DEFAULT '',
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS leverage_accounts_wallet_idx
+      ON leverage_accounts(wallet, created_at DESC);
+    CREATE INDEX IF NOT EXISTS leverage_accounts_status_idx
+      ON leverage_accounts(status, created_at DESC);
   `);
 
   // Internal SVX payments have no chain hash. Preserve the historical NOT NULL column,
@@ -1459,7 +1479,7 @@ export function openDatabase(dataRoot) {
     accounts:new Map(db.prepare('SELECT address,payload_json FROM platform_accounts').all().map(row => [String(row.address).toLowerCase(), row.payload_json])),
     orders:new Map(db.prepare('SELECT id,payload_json FROM orders').all().map(row => [row.id, row.payload_json])),
     fills:new Map(db.prepare('SELECT id,payload_json FROM fills').all().map(row => [row.id, row.payload_json])),
-    audit:new Map(db.prepare('SELECT event_id,payload_json FROM audit_log').all().map(row => [row.event_id, row.payload_json])),
+    audit:new Map(db.prepare('SELECT event_id,payload_json FROM audit_log ORDER BY sequence DESC LIMIT 20000').all().map(row => [row.event_id, row.payload_json])),
     settings:new Map(db.prepare('SELECT setting_key,payload_json FROM service_settings').all().map(row => [row.setting_key, row.payload_json])),
   };
   let cacheTransaction = null;
@@ -1590,7 +1610,7 @@ export function openDatabase(dataRoot) {
       version:meta.version || 3, accounts,
       orders:db.prepare('SELECT payload_json FROM orders ORDER BY created_at').all().map(row => parse(row.payload_json, {})),
       fills:db.prepare('SELECT payload_json FROM fills ORDER BY created_at').all().map(row => parse(row.payload_json, {})),
-      audit:db.prepare('SELECT payload_json FROM audit_log ORDER BY sequence').all().map(row => parse(row.payload_json, {})),
+      audit:db.prepare('SELECT payload_json FROM (SELECT payload_json, sequence FROM audit_log ORDER BY sequence DESC LIMIT 20000) AS recent ORDER BY sequence ASC').all().map(row => parse(row.payload_json, {})),
       insuranceFundUnits:meta.insuranceFundUnits || '0', badDebtUnits:meta.badDebtUnits || '0',
       lastFundingAt:meta.lastFundingAt || Date.now(), lastFundingAtBySymbol:meta.lastFundingAtBySymbol || {},
     };
@@ -1713,6 +1733,74 @@ export function openDatabase(dataRoot) {
     const item = { ...current, ...patch };
     db.prepare('UPDATE ai_managed_rewards SET payload_json=? WHERE id=?').run(json(item), String(id));
     return item;
+  }
+
+  // ── 体验额度账户 ──────────────────────────────────────────────────────────
+  const leverageAccountRow = row => row && {
+    id: row.id,
+    wallet: row.wallet,
+    tokenMint: row.token_mint,
+    depositedUnits: row.deposited_units,
+    depositValueUnits: row.deposit_value_units,
+    creditLimitUnits: row.credit_limit_units,
+    equityUnits: row.equity_units,
+    status: row.status,
+    note: row.note || '',
+    createdAt: Number(row.created_at) || 0,
+    updatedAt: Number(row.updated_at) || 0,
+  };
+
+  function insertLeverageAccount(account) {
+    const now = Number(account.updatedAt ?? account.createdAt ?? Date.now());
+    db.prepare(`INSERT INTO leverage_accounts
+      (id,wallet,token_mint,deposited_units,deposit_value_units,credit_limit_units,equity_units,status,note,created_at,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?)`).run(
+      String(account.id || ''), String(account.wallet || '').toLowerCase(),
+      String(account.tokenMint || ''), String(account.depositedUnits || '0'),
+      String(account.depositValueUnits || '0'), String(account.creditLimitUnits || '0'),
+      String(account.equityUnits || '0'), String(account.status || 'active'),
+      String(account.note || ''), Number(account.createdAt ?? Date.now()), now,
+    );
+    return getLeverageAccountById(account.id);
+  }
+
+  function getLeverageAccountById(id) {
+    const row = db.prepare('SELECT * FROM leverage_accounts WHERE id=?').get(String(id || ''));
+    return leverageAccountRow(row) || null;
+  }
+
+  function getActiveLeverageAccount(wallet) {
+    const row = db.prepare(`SELECT * FROM leverage_accounts
+      WHERE wallet=? COLLATE NOCASE AND status='active' ORDER BY created_at DESC LIMIT 1`)
+      .get(String(wallet || '').toLowerCase());
+    return leverageAccountRow(row) || null;
+  }
+
+  function getLatestLeverageAccount(wallet) {
+    const row = db.prepare(`SELECT * FROM leverage_accounts
+      WHERE wallet=? COLLATE NOCASE ORDER BY created_at DESC LIMIT 1`)
+      .get(String(wallet || '').toLowerCase());
+    return leverageAccountRow(row) || null;
+  }
+
+  function listLeverageAccounts({ status = '', limit = 200 } = {}) {
+    const bounded = Math.min(Math.max(Number(limit) || 200, 1), 1000);
+    const rows = status
+      ? db.prepare('SELECT * FROM leverage_accounts WHERE status=? ORDER BY created_at DESC LIMIT ?').all(String(status), bounded)
+      : db.prepare('SELECT * FROM leverage_accounts ORDER BY created_at DESC LIMIT ?').all(bounded);
+    return rows.map(leverageAccountRow);
+  }
+
+  function updateLeverageAccount(id, patch = {}) {
+    const current = getLeverageAccountById(id);
+    if (!current) return null;
+    db.prepare('UPDATE leverage_accounts SET equity_units=?,status=?,note=?,updated_at=? WHERE id=?').run(
+      String(patch.equityUnits !== undefined ? patch.equityUnits : current.equityUnits),
+      String(patch.status !== undefined ? patch.status : current.status),
+      String(patch.note !== undefined ? patch.note : current.note),
+      Number(patch.updatedAt) || Date.now(), String(id),
+    );
+    return getLeverageAccountById(id);
   }
 
   function hasSchemaMigration(version) {
@@ -2024,6 +2112,8 @@ export function openDatabase(dataRoot) {
   const setCommunityMemberMuteStmt = db.prepare(`UPDATE community_members SET muted_until=?, updated_at=? WHERE address=? COLLATE NOCASE`);
   const deleteCommunityMessageStmt = db.prepare(`UPDATE community_messages SET status='deleted', deleted_at=?, deleted_by=?
     WHERE id=? AND status='visible'`);
+  const clearExpiredCommunityVideosStmt = db.prepare(`UPDATE community_messages SET payload_json='{}'
+    WHERE kind='video' AND status='visible' AND created_at<? AND payload_json<>'{}'`);
   const listCommunityMessagesAdminStmt = db.prepare(`SELECT * FROM community_messages ORDER BY id DESC LIMIT ?`);
   const getCommunityAdminStmt = db.prepare(`SELECT * FROM community_admins WHERE address=? COLLATE NOCASE LIMIT 1`);
   const listCommunityAdminsStmt = db.prepare(`SELECT * FROM community_admins ORDER BY appointed_at DESC LIMIT ?`);
@@ -2227,6 +2317,10 @@ export function openDatabase(dataRoot) {
     WHERE wallet=? COLLATE NOCASE AND biz_type=? AND biz_id=? AND period_key=?`);
   const listATokenPendingRewardsStmt = db.prepare(`SELECT * FROM a_token_pending_rewards
     WHERE wallet=? COLLATE NOCASE AND status=? ORDER BY created_at DESC LIMIT ?`);
+  const listAllATokenPendingRewardsStmt = db.prepare(`SELECT * FROM a_token_pending_rewards
+    WHERE wallet=? COLLATE NOCASE ORDER BY created_at DESC LIMIT ?`);
+  const listATokenPendingRewardsByBizIdStmt = db.prepare(`SELECT * FROM a_token_pending_rewards
+    WHERE wallet=? COLLATE NOCASE AND biz_type=? AND biz_id=? ORDER BY created_at LIMIT ?`);
   const listDueATokenPendingRewardsStmt = db.prepare(`SELECT * FROM a_token_pending_rewards
     WHERE status='pending' AND expires_at<=? ORDER BY expires_at LIMIT ?`);
   const markATokenPendingRewardClaimedStmt = db.prepare(`UPDATE a_token_pending_rewards
@@ -2311,7 +2405,7 @@ export function openDatabase(dataRoot) {
   const listActiveATokenBlindBoxesStmt = db.prepare(`SELECT * FROM a_token_blind_boxes
     WHERE status='active' ORDER BY started_at LIMIT ?`);
   const listRecentATokenBlindBoxesStmt = db.prepare(`SELECT * FROM a_token_blind_boxes
-    ORDER BY started_at DESC LIMIT ?`);
+    ORDER BY started_at DESC LIMIT ? OFFSET ?`);
   const updateATokenBlindBoxStmt = db.prepare(`UPDATE a_token_blind_boxes
     SET status=?,issued_units=?,last_issue_day=?,completed_at=?,payload_json=?
     WHERE id=?`);
@@ -2930,6 +3024,16 @@ export function openDatabase(dataRoot) {
       .all(String(wallet || '').toLowerCase(), String(status || 'pending'), Math.min(Math.max(Number(limit) || 200, 1), 5000))
       .map(mapATokenPendingReward);
   }
+  function listAllATokenPendingRewards(wallet, limit = 500) {
+    return listAllATokenPendingRewardsStmt
+      .all(String(wallet || '').toLowerCase(), Math.min(Math.max(Number(limit) || 500, 1), 5000))
+      .map(mapATokenPendingReward);
+  }
+  function listATokenPendingRewardsByBizId(wallet, bizType, bizId, limit = 1000) {
+    return listATokenPendingRewardsByBizIdStmt
+      .all(String(wallet || '').toLowerCase(), String(bizType || ''), String(bizId || ''), Math.min(Math.max(Number(limit) || 1000, 1), 5000))
+      .map(mapATokenPendingReward);
+  }
   function listDueATokenPendingRewards(now, limit = 500) {
     return listDueATokenPendingRewardsStmt
       .all(Number(now), Math.min(Math.max(Number(limit) || 500, 1), 5000))
@@ -3192,9 +3296,9 @@ export function openDatabase(dataRoot) {
       .all(Math.min(Math.max(Number(limit) || 200, 1), 5000)).map(blindBoxRow);
   }
   // 后台概率核对：最近开出的盲盒（按参与时间倒序）
-  function listRecentATokenBlindBoxes(limit = 500) {
+  function listRecentATokenBlindBoxes(limit = 500, offset = 0) {
     return listRecentATokenBlindBoxesStmt
-      .all(Math.min(Math.max(Number(limit) || 500, 1), 5000)).map(blindBoxRow);
+      .all(Math.min(Math.max(Number(limit) || 500, 1), 5000), Math.max(0, Number(offset) || 0)).map(blindBoxRow);
   }
   function updateATokenBlindBox(id, { status, issuedUnits, lastIssueDay, completedAt, payload } = {}) {
     const current = getATokenBlindBoxById(id);
@@ -4242,6 +4346,9 @@ export function openDatabase(dataRoot) {
   function softDeleteCommunityMessage(id, deletedBy, now = Date.now()) {
     return deleteCommunityMessageStmt.run(Number(now), String(deletedBy), Number(id)).changes > 0;
   }
+  function clearExpiredCommunityVideos(cutoff = Date.now() - 24 * 60 * 60_000) {
+    return Number(clearExpiredCommunityVideosStmt.run(Number(cutoff)).changes || 0);
+  }
   function listCommunityMessagesAdmin(limit = 100) {
     return listCommunityMessagesAdminStmt.all(Math.min(Math.max(Number(limit) || 100, 1), 500));
   }
@@ -4510,7 +4617,7 @@ export function openDatabase(dataRoot) {
     insertATokenMatchPoolEntry, getATokenMatchPoolEntry, listATokenMatchPoolEntries, listDueATokenMatchPoolEntries, markATokenMatchPoolEntryReleased,
     insertATokenTurboPurchase, getATokenTurboPurchase, listATokenTurboPurchases,
     insertATokenPendingRewardRow, getATokenPendingReward, getATokenPendingRewardByKey,
-    listATokenPendingRewards, listDueATokenPendingRewards, markATokenPendingRewardClaimed,
+    listATokenPendingRewards, listAllATokenPendingRewards, listATokenPendingRewardsByBizId, listDueATokenPendingRewards, markATokenPendingRewardClaimed,
     expireATokenPendingReward, expireDueATokenPendingRewards, reverseATokenPendingReward,
     insertATokenLpPoolEntryRow, listATokenLpPoolEntries, getATokenLpPoolEntryByRef, getATokenLpPoolBalance,
     listAllATokenLpPoolEntries,
@@ -4562,7 +4669,7 @@ export function openDatabase(dataRoot) {
     getCommunityMessageByClient, listCommunityMessages, latestCommunityMessageId,
     countCommunityUnread, countCommunityWalletRecent, getCommunityRead, setCommunityRead,
     getCommunityMessageByRef, listCommunityMembersAll, setCommunityMemberStatus, setCommunityMemberMute,
-    softDeleteCommunityMessage, listCommunityMessagesAdmin,
+    softDeleteCommunityMessage, clearExpiredCommunityVideos, listCommunityMessagesAdmin,
     getCommunityAdmin, listCommunityAdmins, listActiveCommunityAdminAddresses,
     appointCommunityAdmin, revokeCommunityAdmin, insertCommunityAdminLog, listCommunityAdminLogs,
     listCommunitySensitiveWords, addCommunitySensitiveWord, removeCommunitySensitiveWord,
@@ -4576,6 +4683,9 @@ export function openDatabase(dataRoot) {
     upsertAirdropAccount, getAirdropAccount, insertAirdropFlow, listAirdropFlows, findAirdropFlowByRef, sumAirdropFlowsWeek,
     // 代理账号
     createAgent, listAgents, getAgentById, getAgentByUsername, updateAgentStatus, updateAgentPassword, updateAgentWallet, deleteAgent,
+    // 体验额度账户
+    insertLeverageAccount, getLeverageAccountById, getActiveLeverageAccount, getLatestLeverageAccount,
+    listLeverageAccounts, updateLeverageAccount,
   };
   instances.set(root, api);
   return api;

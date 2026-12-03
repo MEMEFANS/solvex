@@ -457,7 +457,8 @@
     if (button) button.disabled = true;
     try {
       await window.loadPageFeature(`a-token-${type}`);
-      await (type === 'transfer' ? window.ATokenTransfer : window.ATokenWithdrawal).open();
+      if (type !== 'withdrawal') return;
+      await window.ATokenWithdrawal.open();
     } catch (error) { showToast(error.message, 'error'); }
     finally { if (button) button.disabled = false; }
   }

@@ -1,6 +1,5 @@
 import { randomBytes, randomInt } from 'node:crypto';
 import { createCommunityService } from './community-service.js';
-import { createCommunityRedPacketService } from './community-redpacket-service.js';
 
 const MAIN = '100001';
 const key = value => String(value || '').toLowerCase();
@@ -146,10 +145,10 @@ export function createCommunityGroupService({database, walletService, teamServic
         return {...item, latestMessage: latest ? { body:latest.kind==='image'?'[图片]':String(latest.body||'').slice(0,80), nickname:latest.nickname, createdAt:Number(latest.created_at||0) } : null,
           unread: wallet ? Number(unreadStmt.get(g.number,Number(member?.last_read_id||0),wallet)?.n||0) : 0};
       });
-    return {groups:result,canCreate:Boolean(wallet)&&Number(teamService.snapshot(wallet).level)>=3};
+    return {groups:result,canCreate:Boolean(wallet)&&Boolean(adminService?.isAdmin?.(wallet))};
   }
   function create(wallet,{name}) {
-    if (Number(teamService.snapshot(wallet).level)<3) fail('V3及以上才可创建私人群');
+    if (!adminService?.isAdmin?.(wallet)) fail('仅管理员可创建私人群');
     const title=String(name||'').trim();if(!title||title.length>40) fail('群名称需为1至40个字');
     if(db.prepare("SELECT COUNT(*) n FROM community_groups WHERE owner=?").get(key(wallet)).n>=20) fail('每个钱包最多创建20个私人群');
     let number;do{number=String(randomInt(200000,1000000));}while(get(number));
@@ -220,8 +219,7 @@ export function createCommunityGroupService({database, walletService, teamServic
       };
       const scopedDb=new Proxy(database,{get:(target,prop)=>prop in overrides?overrides[prop]:target[prop]});
       const service=createCommunityService({database:scopedDb,clock});
-      const packets=createCommunityRedPacketService({database:scopedDb,walletService,clock,ensureMember:service.ensureMember});
-      cache.set(n,{service,redPacketService:packets});
+      cache.set(n,{service,redPacketService:null});
     }
     return {...cache.get(n),group:view(group,wallet)};
   }

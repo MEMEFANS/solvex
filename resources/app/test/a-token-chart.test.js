@@ -39,6 +39,7 @@ try {
     await page.setContent('<!DOCTYPE html><html lang="zh-CN"><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body><div class="main-content"><div id="tab-a-token-trade" class="tab-panel portal-page active"></div></div></body></html>');
     await page.addStyleTag({ path:path.join(publicDir, 'styles/critical.css') });
     await page.addStyleTag({ path:path.join(publicDir, 'styles/lazy.css') });
+    await page.addStyleTag({ path:path.join(publicDir, '../frontend/src/svx-chart.css') });
     await page.addScriptTag({ path:path.join(publicDir, 'js/theme.js') });
     await page.addScriptTag({ path:path.join(publicDir, 'vendor/lightweight-charts.js') });
     await page.evaluate(fixtures => {
@@ -73,7 +74,7 @@ try {
       } };
     }, fixtures);
     await page.addScriptTag({ path:source });
-    await page.evaluate(async () => { aixPage.render(); await aixPage.load(); });
+    await page.evaluate(async () => { aixPage.render(); await aixPage.load(); atradeSetChartSource('quote'); });
     await page.waitForFunction(() => window.testSeries?.data().length === 500);
     await paint(page);
     for (const period of ['1m', '5m', '15m', '1h', '4h', '1d']) {
@@ -83,7 +84,7 @@ try {
       result.measurements.push({ viewport:viewport.width, period, ...metrics });
       if (!baseline) {
         assert.equal(metrics.count, fixtures[period].length, 'Keep all real history available');
-        assert(metrics.spacing >= 8 && metrics.spacing <= 14, 'Readable default candle spacing');
+        assert(metrics.spacing >= 3 && metrics.spacing <= 14, 'Responsive default candle spacing');
         assert(Math.abs(metrics.pixelGap - metrics.spacing) < 0.01, 'Measure rendered candle spacing');
         assert(metrics.lastX >= 0 && metrics.lastX < metrics.paneWidth, 'Latest candle visible');
         assert(metrics.range.to - metrics.range.from < 150, 'Do not squeeze all 500 candles into the viewport');
@@ -143,7 +144,7 @@ try {
     await page.setViewport({ ...viewport, width:viewport.width === 390 ? 720 : 980 });
     await paint(page);
     const resized = await measure(page);
-    assert.equal(resized.spacing, 12);
+    assert.equal(resized.spacing, latest.spacing, 'Resize preserves the chosen candle width');
     assert(resized.lastX > 0 && resized.lastX < resized.paneWidth);
     mark(`${viewport.width}px: resizing changes visible candle count, not candle width`);
 
@@ -165,9 +166,39 @@ try {
       pendingKlines = [];
     });
     await paint(page);
-    assert.equal((await measure(page)).spacing, 12);
+    assert((await measure(page)).spacing >= 3, 'New period keeps readable candles');
     assert.equal(await page.evaluate(() => testSeries.data().at(-1).close), fixtures['1m'].at(-1).close);
     mark(`${viewport.width}px: stale refresh and rapid period switching cannot overwrite new data`);
+
+    const flatCandles = candles('15m', 500).map(bar => ({ time:bar.time, open:0.1, high:0.1, low:0.1, close:0.1 }));
+    await page.evaluate(data => { fixtures['15m'] = data; return atradeSwitchPeriod('15m'); }, flatCandles);
+    await paint(page);
+    assert.deepEqual(await page.evaluate(() => testSeries.data()), flatCandles, 'The actual-quote view retains original OHLC values');
+    assert.equal(await page.evaluate(() => testSeries.options().priceFormat.precision), 4);
+    assert.equal(await page.evaluate(() => testSeries.priceFormatter().format(0.10001927)), '0.1000');
+    await page.evaluate(() => atradeSetChartSource('illustration'));
+    await paint(page);
+    const illustration = await page.evaluate(() => ({data:testSeries.data(),notice:document.getElementById('atrade-chart-notice').textContent,
+      watermark:document.getElementById('atrade-chart-watermark').hidden,ohlc:document.getElementById('atrade-chart-ohlc').textContent}));
+    assert.match(illustration.notice,/模拟数据.*不用于成交或结算/);
+    assert.match(illustration.notice,/实际买卖报价：0\.1234 USDT/);
+    assert.equal(illustration.watermark,false);
+    assert.match(illustration.ohlc,/^示意｜开 \d+\.\d{4}  高 \d+\.\d{4}  低 \d+\.\d{4}  收 \d+\.\d{4}$/);
+    assert(illustration.data.some(bar=>bar.close>bar.open)&&illustration.data.some(bar=>bar.close<bar.open),'Illustration has both up and down candles');
+    assert(illustration.data.some(bar=>bar.high>Math.max(bar.open,bar.close))&&illustration.data.some(bar=>bar.low<Math.min(bar.open,bar.close)),'Illustration has sampled upper and lower wicks');
+    assert(illustration.data.every(bar=>bar.high<=0.1005&&bar.low>=0.0995),'Illustration remains within the declared narrow range');
+    assert.deepEqual(illustration.data.map(bar=>bar.time),flatCandles.map(bar=>bar.time),'Only render periods that actually exist');
+    await page.evaluate(() => atradeSetChartSource('illustration'));
+    assert.deepEqual(await page.evaluate(() => testSeries.data()),illustration.data,'Illustration is deterministic, not random on each render');
+    await page.$eval('#atrade-chart', node=>node.scrollIntoView({block:'center'}));
+    await (await page.$('.atrade-chart-card')).screenshot({path:path.join(auditDir, 'illustration-'+viewport.width+'.png')});
+    await page.evaluate(() => atradeSetChartSource('quote'));
+    assert.deepEqual(await page.evaluate(() => testSeries.data()),flatCandles,'Switching back reveals the untouched actual quote history');
+    const movingBar={time:flatCandles.at(-1).time+900,open:0.1,low:0.1,high:0.10001927,close:0.10001927};
+    await page.evaluate(bar=>{fixtures['15m'].push(bar);return atradeRefreshKline();},movingBar);
+    await paint(page);
+    assert.deepEqual(await page.evaluate(() => testSeries.data().at(-1)),movingBar,'Live actual quotes retain their full precision');
+    mark(viewport.width+'px: labelled illustration has real candle geometry while actual quotes stay unchanged and display four decimals');
 
     await page.evaluate(() => { fixtures['1d'] = []; return atradeSwitchPeriod('1d'); });
     // 内盘阶段（未接链上）没有成交 K 线时，用内盘指导价铺满最近 60 个周期，图表不再空白

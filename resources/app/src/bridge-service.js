@@ -54,7 +54,8 @@ export function createBridgeService({
 } = {}) {
   const networkMap = new Map((Array.isArray(networks) ? networks : []).map(network => [String(network.id || '').toLowerCase(), network]));
   const settlement = networkMap.get(String(settlementNetwork || '').toLowerCase());
-  const receiver = depositAddress ? normalizeAddress(depositAddress, '平台结算') : '';
+  // 跨链桥只支持 EVM 地址；非 EVM 地址视为未配置。
+  const receiver = depositAddress && isAddress(String(depositAddress)) ? getAddress(String(depositAddress)) : '';
   const tools = [...new Set((Array.isArray(allowedBridges) ? allowedBridges : []).map(String).filter(Boolean))];
   const active = Boolean(enabled && settlement && receiver && tools.length && typeof fetchImpl === 'function');
   const baseUrl = String(apiUrl || DEFAULT_API_URL).replace(/\/$/, '');

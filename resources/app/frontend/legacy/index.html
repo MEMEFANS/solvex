@@ -40,12 +40,8 @@
   <span class="hdot idle operator-only" id="hdr-ex-dot" title=""></span><span id="hdr-ex" class="badge badge-paper operator-only">EX: PAPER</span>
   <span class="hdot idle operator-only" id="hdr-rs-dot" title=""></span><span id="hdr-rs" class="badge badge-paper operator-only">RS: PAPER</span>
   <div class="main-tabs" role="navigation" aria-label="主导航">
-    <button class="tab-btn active" data-nav-zh="矿池" onclick="switchTab('earn')">矿池</button>
-    <button class="tab-btn" id="open-aix-mall" data-nav-zh="商城" onclick="switchTab('mall')">商城</button>
-    <span class="tab-sep" aria-hidden="true"></span>
-    <button class="tab-btn" data-nav-zh="交易" data-trade-nav="trade" onclick="openTradePage('spot')">交易</button>
+    <button class="tab-btn active" data-nav-zh="交易" data-trade-nav="trade" onclick="openTradePage('spot')">交易</button>
     <button class="tab-btn" data-nav-zh="群聊" onclick="switchTab('community-chat')">群聊</button>
-    <button class="tab-btn" data-nav-zh="SVX交易" onclick="switchTab('a-token-trade')">SVX交易</button>
     <span class="tab-sep" aria-hidden="true"></span>
     <button class="tab-btn" data-nav-zh="合约风云榜" onclick="switchTab('leaderboard')">合约风云榜</button>
     <button class="tab-btn" data-nav-zh="团队" onclick="switchTab('referrals')">团队</button>
@@ -54,8 +50,6 @@
     <button class="tab-btn" data-nav-zh="在线客服" onclick="switchTab('support')">在线客服</button>
     <button class="tab-btn" data-nav-zh="Ai量化" onclick="switchTab('ai-managed')">Ai量化</button>
     <button class="tab-btn operator-only" onclick="switchTab('portfolio')">投资组合</button>
-    <button class="tab-btn operator-only" onclick="switchTab('vaults')">金库</button>
-    <button class="tab-btn operator-only" onclick="switchTab('staking')">能量</button>
     <button class="tab-btn operator-only" onclick="switchTab('ledger')">机器人账本</button>
     <button class="tab-btn operator-only" onclick="switchTab('ai')">AI 助手</button>
   </div>
@@ -198,8 +192,6 @@
   </div>
 </div>
 
-<div id="tab-partner-plan" class="tab-panel"></div>
-
 <div id="tab-ai-managed" class="tab-panel">
   <main class="aim-page">
     <section class="aim-banner">
@@ -288,38 +280,11 @@
 </div>
 
 <div id="tab-portfolio" class="tab-panel portal-page"></div>
-<div id="tab-earn" class="tab-panel portal-page active">  <!-- 首屏静态骨架：JS 就绪前先画出页面结构（earn.js 就绪后以相同结构重绘，无闪烁） -->
-  <div class="portal-shell">
-    <header class="portal-heading"><div><h1>矿池</h1><p>探索 SVX 生态，管理你的每一份资产</p></div></header>
-    <div class="earn-sub-tabs">
-      <button class="earn-sub-tab active" type="button">矿池</button>
-      <button class="earn-sub-tab" type="button">待领取</button>
-      <button class="earn-sub-tab" type="button">能量</button>
-      <button class="earn-sub-tab" type="button">股东</button>
-      <button class="earn-sub-tab" type="button">盲盒</button>
-      <button class="earn-sub-tab" type="button">超速驱动协议</button>
-    </div>
-    <div id="earn-content"><div class="portal-loading"><i></i><i></i><i></i><i></i><i></i><i></i></div></div>
-  </div>
-</div>
-<div id="tab-vaults" class="tab-panel portal-page"></div>
-<div id="tab-staking" class="tab-panel portal-page"></div>
 <div id="tab-referrals" class="tab-panel portal-page"></div>
 <div id="tab-community-chat" class="tab-panel portal-page"></div>
 
 <div id="tab-leaderboard" class="tab-panel portal-page"></div>
-<div id="tab-a-token-trade" class="tab-panel portal-page"></div>
 <div id="tab-support" class="tab-panel portal-page"></div>
-<!-- Solvex 商城：站内标签页嵌入（iframe 同源，高度自适应；商城自身页头页脚在 ?embed=1 下隐藏） -->
-<div id="tab-mall" class="tab-panel portal-page"><iframe id="mall-frame" src="/mall.html?embed=1&v=20261114-logo-palette-1" title="Solvex 商城" style="width:100%;border:0;display:block;min-height:75vh;background:transparent" loading="lazy"></iframe></div>
-<script>
-addEventListener('message', e => {
-  if (e.origin === location.origin && e.data?.type === 'mall-height') {
-    const f = document.getElementById('mall-frame');
-    if (f) f.style.height = Math.max(600, e.data.h + 4) + 'px';
-  }
-});
-</script>
 
 <div class="market-picker-backdrop" id="trade-market-picker" hidden>
   <div class="market-picker-dialog">
@@ -528,6 +493,9 @@ addEventListener('message', e => {
           <div><label for="withdraw-network">提现网络</label><select id="withdraw-network"></select></div>
           <div><label for="withdraw-amount">提现数量</label><input id="withdraw-amount" type="text" inputmode="decimal" placeholder="输入 USDT 数量"></div>
         </div>
+        <div class="account-form-row">
+          <div style="grid-column:1/-1"><label for="withdraw-address">BSC 收款地址（当前连接钱包）</label><input id="withdraw-address" type="text" autocomplete="off" spellcheck="false" placeholder="连接钱包后自动填入当前地址" readonly></div>
+        </div>
         <p id="withdraw-rule-hint" style="margin:6px 0 0;font-size:12px;opacity:.72">单笔最小 1 USDT · 无手续费</p>
         <button id="withdraw-submit" class="btn btn-smart" onclick="submitWithdrawal()">提交提现申请</button>
         <div id="withdraw-status" class="account-status"></div>
@@ -610,20 +578,18 @@ addEventListener('message', e => {
 <!-- Dictionaries are loaded asynchronously by i18n.js; wallet startup does not wait for them. -->
 <footer class="svx-site-footer"><div class="svx-footer-brand">Solvex <span>CONNECT. TRADE. EXPLORE.</span></div><div class="svx-footer-links"><button type="button" onclick="switchTab('support')">帮助与客服</button><button type="button" onclick="switchTab('community-chat')">加入社区</button><span>© Solvex</span></div></footer>
 <nav class="svx-mobile-dock" aria-label="常用导航">
-  <button type="button" data-page="earn" class="active" onclick="switchTab('earn')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 9 5-9 5-9-5 9-5ZM3 12l9 5 9-5M3 16l9 5 9-5"/></svg><span>矿池</span></button>
-  <button type="button" data-page="trade" onclick="openTradePage('spot')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4v16M3 8h4v6H3M12 3v17m-2-13h4v5h-4m9-7v15m-2-9h4v6h-4"/></svg><span>交易</span></button>
+  <button type="button" data-page="trade" class="active" onclick="openTradePage('spot')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4v16M3 8h4v6H3M12 3v17m-2-13h4v5h-4m9-7v15m-2-9h4v6h-4"/></svg><span>交易</span></button>
   <button type="button" data-page="community-chat" onclick="switchTab('community-chat')"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 11.5a8.4 8.4 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.4 8.4 0 0 1-3.8-.9L3 21l1.9-5.7a8.4 8.4 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.4 8.4 0 0 1 3.8-.9h.5a8.5 8.5 0 0 1 8 8v.5Z"/></svg><span>群聊</span></button>
   <button type="button" data-page="referrals" onclick="switchTab('referrals')"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3"/><path d="M3 20v-2a6 6 0 0 1 12 0v2M16 5a3 3 0 0 1 0 6m2 3a5 5 0 0 1 3 5v1"/></svg><span>团队</span></button>
   <button type="button" data-page="account" onclick="switchTab('account')"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="15" rx="3"/><path d="M3 9V6a3 3 0 0 1 3-3h12m3 8h-5v5h5"/><circle cx="17" cy="13.5" r=".5"/></svg><span>资产</span></button>
 </nav>
-<script defer src="/js/i18n.js?v=20261111-domain-team-1"></script>
+<script defer src="/js/i18n.js?v=20261203-default-en-1"></script>
 <script defer src="/js/core.js?v=20261111-domain-team-1"></script>
 <script defer src="/js/device-id.js?v=20261111-domain-team-1"></script>
-<script defer src="/js/wallet.js?v=20261115-entry-signature-1"></script>
+<script defer src="/js/wallet.js?v=20261203-bsc-1"></script>
 <script defer src="/js/portal-shared.js?v=20261111-domain-team-1"></script>
 <script defer src="/js/page-loader.js?v=20261112-internal-kline-8"></script>
-<script defer src="/js/earn.js?v=20261111-domain-light-3"></script>
-<script defer src="/js/announcement.js?v=20261111-domain-team-1"></script>
+<script defer src="/js/announcement.js?v=20261203-default-en-1"></script>
 <!-- Wallet scripts are independent of the chart/trading download queue. -->
 <script>
 window.loadWalletConnector = function() {
@@ -644,11 +610,11 @@ if ('serviceWorker' in navigator) {
 }
 </script>
 <script>
-// 进平台默认显示矿机页（Portal 动态内容需触发一次 switchTab 才会加载）
+// 进平台默认显示交易页（Portal 动态内容需触发一次 switchTab 才会加载）
 // 上方 defer 脚本在 DOMContentLoaded 前按序执行完毕，此处监听事件保证在其后运行
 document.addEventListener('DOMContentLoaded', () => {
   const page = new URLSearchParams(location.search).get('page');
-  switchTab(page === 'ai-managed' ? page : 'earn').catch(error => console.error('默认页加载失败', error));
+  switchTab(page === 'ai-managed' ? page : 'trade').catch(error => console.error('默认页加载失败', error));
 });
 </script>
 </body>

@@ -1,18 +1,18 @@
 // Retain Chinese sources: language switches must never reverse-translate a translation.
 window.I18n = (() => {
-  const KEY='trade-lang';
+  const KEY='trade-lang-v2';
   const LANGS=[['zh','简体中文'],['zh-TW','繁體中文'],['en','English'],['ja','日本語'],['ko','한국어'],['ru','Русский'],['es','Español']];
   const ATTRS=['placeholder','title','aria-label','alt','data-label'];
   const EXCLUDE='script,style,noscript,code,pre,[data-no-translate],#lang-menu';
   const sources=new WeakMap(),attrSources=new WeakMap(),maps=new Map(),loads=new Map();
-  let current='zh',observer,timer,revision=0;
+  let current='zh',observer,revision=0;
   const escapeRe=s=>s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
   function loadScript(file,ready) {
     if(ready())return Promise.resolve();
     if(loads.has(file))return loads.get(file);
     const promise=new Promise((resolve,reject)=>{
       const script=document.createElement('script');
-      script.src='/js/'+file+'?v=20261111-domain-svxfree-1';
+      script.src='/js/'+file+'?v=20261203-default-en-1';
       script.onload=()=>ready()?resolve():reject(new Error('Invalid translation dictionary: '+file));
       script.onerror=()=>reject(new Error('Unable to load translation dictionary: '+file));
       document.head.appendChild(script);
@@ -84,6 +84,17 @@ window.I18n = (() => {
       if(live!==record.rendered)el.setAttribute(attr,record.rendered);
     }
   }
+  // Translate a freshly inserted subtree in place so new nodes are already
+  // localized before the browser paints them (no flash of source text).
+  function translateTree(root) {
+    if(!root)return;
+    if(root.nodeType===Node.TEXT_NODE){textNode(root);return;}
+    if(root.nodeType!==Node.ELEMENT_NODE||root.closest(EXCLUDE))return;
+    attributes(root);
+    const walker=document.createTreeWalker(root,NodeFilter.SHOW_TEXT);
+    while(walker.nextNode())textNode(walker.currentNode);
+    root.querySelectorAll(ATTRS.map(a=>'['+a+']').join(',')).forEach(attributes);
+  }
   function apply() {
     if(!document.body)return;
     observer?.disconnect();
@@ -114,14 +125,30 @@ window.I18n = (() => {
   async function init() {
     if(!observer){
       observer=new MutationObserver(mutations=>{
-        // Chinese is the source language: live clocks/amounts need no translation or full DOM scan.
+        // Chinese is the source language: nothing to do.
         if(current==='zh')return;
-        if(!mutations.some(m=>!((m.target.nodeType===Node.ELEMENT_NODE?m.target:m.target.parentElement)?.closest(EXCLUDE))))return;
-        if(timer)clearTimeout(timer);timer=setTimeout(()=>{timer=null;apply();},50);
+        // Translate only what changed, synchronously in this microtask, so the
+        // localized text lands before the frame is painted.
+        for(const m of mutations){
+          if(m.type==='characterData'){
+            const parent=m.target.parentElement;
+            if(parent&&!parent.closest(EXCLUDE))textNode(m.target);
+          }else if(m.type==='attributes'){
+            if(!m.target.closest(EXCLUDE))attributes(m.target);
+          }else{
+            for(const node of m.addedNodes){
+              if(node.nodeType===Node.TEXT_NODE){
+                if(node.parentElement&&!node.parentElement.closest(EXCLUDE))textNode(node);
+              }else if(node.nodeType===Node.ELEMENT_NODE){
+                translateTree(node);
+              }
+            }
+          }
+        }
       });
     }
-    apply();let saved='zh';try{saved=localStorage.getItem(KEY)||'zh';}catch{}
-    await set(saved);
+    apply();let saved='en';try{saved=localStorage.getItem(KEY)||'en';}catch{}
+    try{await set(saved);}finally{const boot=document.getElementById('svx-boot');if(boot)boot.style.display='none';}
   }
   return {set,init,apply,t:source=>translate(source),toggle:()=>set(current==='zh'?'en':'zh'),langs:LANGS,get current(){return current;}};
 })();

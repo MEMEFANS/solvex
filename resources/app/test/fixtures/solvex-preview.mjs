@@ -1,7 +1,7 @@
 // Isolated browser fixtures. Never connects to a financial service.
 const wallet='0x'+'1'.repeat(40),other='0x'+'2'.repeat(40),now=Date.now(),A=n=>(BigInt(n)*10n**18n).toString();
 const term={days:30,minCoins:'1000',midCoins:'2000',highCoins:'10000',lowRatePct:25,midRatePct:45,highRatePct:55};
-const energy={planId:'energy',label:'能量',energy:true,days:100,dailyRateBps:100,minCoins:'1'};
+const energy={planId:'energy30',label:'能量·30天',energy:true,days:30,dailyRateBps:333,minCoins:'1'};
 const levels=[[1000,6000],[3000,30000],[5000,100000],[10000,500000],[20000,2000000],[40000,5000000],[80000,20000000],[160000,50000000],[320000,100000000],[640000,500000000]].map(([warehouse,teamPerf],i)=>({level:i+1,label:'V'+(i+1),warehouse,teamPerf,ratePct:(i+1)*5}));
 const team={level:3,levelLabel:'V3',upgradeA:'5000',teamPerfA:'128600',directCount:12,indirectCount:24,teamCount:36,teamHoldA:'86500',totalEarnedA:'1280.5',byKind:{stake_direct:'860',stake_level_diff:'420.5'},nextLevel:levels[3],directReferrer:other,TEAM_LEVELS:levels,directs:[{wallet:other,shortAddress:'0x2222…2222',level:2,upgradeA:'3000',teamPerfA:'36000',personalA:'8240',directCount:3,joinedAt:now-12*86400000}]};
 const tiers=[{key:'t500',enabled:true,label:'500U档',priceUsdt:'500',dividendPct:30,members:8,maxMembers:100,fundedTotalUsdt:'0'},{key:'t1000',enabled:false,label:'1000U档',priceUsdt:'1000',dividendPct:70,members:0,maxMembers:0,fundedTotalUsdt:'0'}];

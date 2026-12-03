@@ -1,10 +1,9 @@
 import { isLegacyFundsPath } from './admin-security.js';
-import { SHAREHOLDER_TIERS, SHAREHOLDER_TIER_1000_SETTING_KEY } from './a-token-shareholder-service.js';
 
 // SVX后台路由 /api/admin/a-token/*（需后台 operator session,由 server.js 在 admin 块内调用）
 export function createATokenAdminApi({
-  aTokenService, poolService, stakingService, klineService, orderService, walletService,
-  aTokenTeamService, blindBoxService, aTokenLpJobService,
+  aTokenService, poolService, klineService, orderService, walletService,
+  aTokenTeamService, aTokenLpJobService,
   send, readBody,
 }) {
   async function handle(request, res, pathname, ctx = {}) {
@@ -197,6 +196,13 @@ export function createATokenAdminApi({
         const settings = klineService.saveSettings(patch);
         return send(res, 200, { ok:true, settings });
       }
+      if (klineService && request.method === 'POST' && pathname === '/api/admin/a-token/kline/target') {
+        if (!operatorSession) return send(res, 401, {error:'请先登录管理后台'});
+        if (allowRequest && !allowRequest(request, res, 'a-token-admin', 10, 60_000)) return true;
+        const body = await readBody(request);
+        const settings = klineService.scheduleTargetPrice(body.targetPrice);
+        return send(res, 200, {ok:true, settings, status:klineService.status()});
+      }
       if (klineService && request.method === 'POST' && pathname === '/api/admin/a-token/kline/rebuild') {
         if (allowRequest && !allowRequest(request, res, 'a-token-admin', 2, 60_000)) return true;
         const body = await readBody(request);
@@ -217,51 +223,6 @@ export function createATokenAdminApi({
         const results = [];
         for (let i = 0; i < n; i++) results.push(klineService.tickLiveBar());
         return send(res, 200, { ok:true, ticks: results.length, last: results[results.length - 1] });
-      }
-
-      // ── 盲盒概率档位配置（存 service_settings: blindbox_probability）──
-      // GET：当前配置 + 实际生效来源（config / uniform 兜底）+ 最近开盒分布
-      if (pathname === '/api/admin/a-token/blindbox/config' && request.method === 'GET') {
-        if (!blindBoxService) return send(res, 503, { error:'盲盒未启用', code:'BLINDBOX_DISABLED' });
-        return send(res, 200, { ok:true, ...blindBoxService.adminSnapshot() });
-      }
-      // POST：{ tiers: [{ coins, weight }] }，校验失败返回 400 + 逐条原因
-      if (request.method === 'POST' && pathname === '/api/admin/a-token/blindbox/config') {
-        if (allowRequest && !allowRequest(request, res, 'a-token-admin', 30, 60_000)) return true;
-        if (!blindBoxService) return send(res, 503, { error:'盲盒未启用', code:'BLINDBOX_DISABLED' });
-        const body = await readBody(request).catch(() => ({}));
-        try {
-          blindBoxService.saveProbabilityConfig(body?.tiers);
-          return send(res, 200, { ok:true, ...blindBoxService.adminSnapshot() });
-        } catch (error) {
-          return send(res, 400, {
-            error: error?.message || String(error),
-            code: error?.code || 'BLINDBOX_CONFIG_INVALID',
-            errors: Array.isArray(error?.errors) ? error.errors : [error?.message || String(error)],
-          });
-        }
-      }
-
-      // 合伙人档位：1000 USDT 档默认关闭，可在此开关；档位定义不删除
-      if (pathname === '/api/admin/a-token/shareholder/config' && request.method === 'GET') {
-        const db = walletService.database;
-        let t1000Enabled = false;
-        try { t1000Enabled = JSON.parse(db.getSetting(SHAREHOLDER_TIER_1000_SETTING_KEY) || 'false') === true; } catch { t1000Enabled = false; }
-        return send(res, 200, {
-          ok: true,
-          t1000Enabled,
-          tiers: SHAREHOLDER_TIERS.map(tier => ({
-            key: tier.key, label: tier.label, priceUsdt: tier.priceUsdt, dividendPct: tier.dividendPct,
-            enabled: tier.key === 't500' ? true : t1000Enabled,
-          })),
-        });
-      }
-      if (request.method === 'POST' && pathname === '/api/admin/a-token/shareholder/config') {
-        if (allowRequest && !allowRequest(request, res, 'a-token-admin', 30, 60_000)) return true;
-        const body = await readBody(request).catch(() => ({}));
-        const enabled = body?.t1000Enabled === true || body?.t1000Enabled === '1' || body?.t1000Enabled === 1;
-        walletService.database.saveSetting(SHAREHOLDER_TIER_1000_SETTING_KEY, JSON.stringify(enabled));
-        return send(res, 200, { ok: true, t1000Enabled: enabled });
       }
 
       // ── 自由交易手动开关（service_settings: free_trading_enabled，默认关闭）──

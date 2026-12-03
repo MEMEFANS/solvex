@@ -31,7 +31,7 @@ const TEAM_LEVELS_VIEW = TEAM_LEVELS.map(t => ({
   ratePct: t.rateBps / 100,
 }));
 
-const DIRECT_STAKE_RATE_BPS = 1000n; // 直推 10%：按下级质押收益计算（2026-11-09 新规）
+const DIRECT_DYNAMIC_RATE_BPS = 1000n; // 直推10%：按下级实际领取的质押/矿池/盲盒收益计算。
 
 
 export function createATokenTeamService({ database, walletService, rotationAddresses = '', rotationHideViewers = '', reportingExclusions = null, pendingService = null, clock = () => Date.now() }) {
@@ -191,7 +191,7 @@ export function createATokenTeamService({ database, walletService, rotationAddre
     try {
       let total = walletService.balanceUnits(address, 'A');
       for (const s of database.listATokenStakes(address)) {
-        if (s.planId === 'energy') continue;
+        if (s.planId === 'energy' || s.planId === 'energy30') continue;
         if (s.status === 'active') total += splitStakePayment(s, s.totalEarnedUnits).outstanding;
       }
       return total;
@@ -205,7 +205,7 @@ export function createATokenTeamService({ database, walletService, rotationAddre
     try {
       let total = 0n;
       for (const s of database.listATokenStakes(address)) {
-        if (s.planId === 'energy') continue;
+        if (s.planId === 'energy' || s.planId === 'energy30') continue;
         if (s.status === 'active') total += splitStakePayment(s, s.totalEarnedUnits).outstanding;
       }
       for (const m of database.listATokenMiners(address)) {
@@ -693,8 +693,8 @@ export function createATokenTeamService({ database, walletService, rotationAddre
   // ── 团队业绩记账（P3）：按币计、全团队都算（整条推荐链），可冲销 ──
   // 一笔业务只记一次；id 由 bizType+bizId+链位置确定，重复调用幂等。
   function recordTeamPerformance(sourceWallet, { bizType, bizId, amountUnits, occurredAt = Date.now(), payload = {} } = {}) {
-    // 2026-11-12：能量/质押本金、盲盒产出均不记团队业绩（业绩只认矿池 node 与升级舱 upgrade）
-    if (bizType === 'energy' || bizType === 'stake' || bizType === 'blindbox') return { recorded: 0, depth: 0 };
+    // Energy is a principal release. Blindbox draw value is recorded once at join.
+    if (bizType === 'energy' || bizType === 'stake') return { recorded: 0, depth: 0 };
     const units = BigInt(amountUnits || '0');
     const source = k(sourceWallet);
     if (units <= 0n || !source || !bizType || !bizId) return { recorded: 0, depth: 0 };
@@ -736,7 +736,7 @@ export function createATokenTeamService({ database, walletService, rotationAddre
     return { reversed };
   }
 
-  // ── 团队分润（矿机产出/质押收益通用）：直推 10%（仅质押）+ 级差/平级 ──
+  // ── 团队动态分润：质押/盲盒收益发直推10%；矿池/盲盒收益发等级差 ──
   // 动态收益仅发给当前仍持有有效矿池的用户。
   const eligibleStmt = database.db.prepare("SELECT 1 FROM a_token_nodes WHERE wallet=? AND status='active' AND expires_at>? LIMIT 1");
   function isEligibleRecipient(wallet) { return !!eligibleStmt.get(k(wallet), clock()); }
@@ -749,7 +749,7 @@ export function createATokenTeamService({ database, walletService, rotationAddre
   );
   const escapeLike = (s) => String(s).replace(/[\\%_]/g, '\\$&');
   // prefix: 'miner' → kind=miner_direct/...；'stake' → kind=stake_direct/...
-  function distributeReward(userAddress, rewardUnits, { prefix, sourceId, slotAt = Date.now(), receivedAt = slotAt, sourcePendingId = null }) {
+  function distributeReward(userAddress, rewardUnits, { prefix, sourceId, slotAt = Date.now(), receivedAt = slotAt, sourcePendingId = null, sourceAmountUnits = null }) {
     const dupPattern = `${escapeLike(prefix)}\\_%\\_${escapeLike(sourceId)}\\_${escapeLike(slotAt)}\\_%`;
     if (dupStmt.get(userAddress, dupPattern)) return { distributed:false, reason:'already distributed' };
     const chain = getReferralChain(userAddress);
@@ -803,6 +803,7 @@ export function createATokenTeamService({ database, walletService, rotationAddre
               rewardId, sourceWallet: userAddress, kind: `${prefix}_${kind}`,
               level: levelInfo.level ?? null, rateBps: levelInfo.rateBps ?? null, slotAt,
               sourcePendingId, sourceClaimedAt: sourcePendingId ? receivedAt : null,
+              sourceAmountUnits: sourceAmountUnits == null ? null : String(sourceAmountUnits),
             },
           });
         } else {
@@ -812,18 +813,17 @@ export function createATokenTeamService({ database, walletService, rotationAddre
       results.push({ recipient, kind, amount: amount.toString(), credited:recorded.inserted });
     };
 
-    // ① 直推 10%（2026-11-09 新规）：只按下级「质押收益」计算，不再按投资额；
-    //    矿机产出发放不再产生直推奖励。
-    if ((prefix === 'stake' || prefix === 'node') && chain[0]) {
-      const amt = (totalReward * DIRECT_STAKE_RATE_BPS) / 10000n;
-      credit(chain[0], 'direct', amt, { level: 1, rateBps: Number(DIRECT_STAKE_RATE_BPS) });
+    // ① 直推 10% 按下级实际领取的质押、矿池或盲盒日收益计算，不按投入本金计算。
+    if ((prefix === 'stake' || prefix === 'node' || prefix === 'blindbox') && chain[0]) {
+      const amt = (totalReward * DIRECT_DYNAMIC_RATE_BPS) / 10000n;
+      credit(chain[0], 'direct', amt, { level: 1, rateBps: Number(DIRECT_DYNAMIC_RATE_BPS) });
     }
     // ② 间推：新规归零并彻底移除（旧 10% 逻辑不再保留任何开关）
 
-    // ③ 级差（2026-11-12 口径）：V1~V10 每级 5%，按「矿池每日利息」计提；
+    // ③ 级差（2026-11-12 口径）：V1~V10 每级 5%，按「矿池/盲盒每日收益」计提；
     //    奖励 = 自己比例 − 直接下级比例；平级为 0、下级更高为 0。
     const rateBpsOf = (lvl) => (lvl > 0 ? BigInt(TEAM_LEVELS[lvl - 1].rateBps) : 0n);
-    if (prefix === 'node') {
+    if (prefix === 'node' || prefix === 'blindbox') {
       for (let i = 0; i < chain.length && i < LEVEL_DIFF_MAX_DEPTH; i++) {
         const uplineLevel = getLevel(chain[i]);
         if (uplineLevel <= 0) continue;
@@ -850,13 +850,27 @@ export function createATokenTeamService({ database, walletService, rotationAddre
       if (!source || BigInt(source.amount_units) !== BigInt(rewardUnits)) return { distributed: false, reason: 'source_not_claimed' };
       return distributeReward(k(userAddress), source.amount_units, {
         prefix: 'node', sourceId: nodeId, slotAt, receivedAt: Number(source.claimed_at), sourcePendingId: source.id,
+        sourceAmountUnits: source.amount_units,
       });
     });
   }
 
-  // ── 质押收益分润（仅直推 10%）──
+  // ── 质押收益分润（直推 10%，不发级差）──
   function distributeStakeReward(userAddress, rewardUnits, stakeId, slotAt = Date.now(), receivedAt = slotAt) {
     return transaction(() => distributeReward(userAddress, rewardUnits, { prefix: 'stake', sourceId: stakeId, slotAt, receivedAt }));
+  }
+
+  function distributeBlindBoxReward(userAddress, rewardUnits, boxId, pendingId, slotAt = Date.now(), receivedAt = slotAt) {
+    return transaction(() => {
+      const source = database.db.prepare(`SELECT id,amount_units,claimed_at FROM a_token_pending_rewards
+        WHERE id=? AND wallet=? AND biz_type='blindbox' AND biz_id=? AND status='claimed'`).get(
+        String(pendingId), k(userAddress), String(boxId));
+      if (!source || BigInt(source.amount_units) !== BigInt(rewardUnits)) return { distributed:false, reason:'source_not_claimed' };
+      return distributeReward(k(userAddress), source.amount_units, {
+        prefix:'blindbox', sourceId:boxId, slotAt, receivedAt:Number(source.claimed_at),
+        sourcePendingId:source.id, sourceAmountUnits:source.amount_units,
+      });
+    });
   }
 
   // 新方案取消平级奖；保留方法以兼容调度入口，不再生成或补发任何平级奖励。
@@ -1169,10 +1183,14 @@ export function createATokenTeamService({ database, walletService, rotationAddre
     if (row.bizType === 'node' && String(row.periodKey).startsWith('interest_') && row.asset === 'A') {
       distributeNodeReward(row.wallet, row.amountUnits, row.bizId, row.availableAt, row.claimedAt);
     }
+    if (row.bizType === 'blindbox' && row.asset === 'A') {
+      distributeBlindBoxReward(row.wallet, row.amountUnits, row.bizId, row.id, row.availableAt, row.claimedAt);
+    }
   });
 
   return { reportingMinerSummary, snapshot, snapshotAll, getLevel, levelInfo, setAdminVLevel, setManualLevel, calcLevel, distributeNodeReward, distributeStakeReward, distributeToA10Pool, getReferralChain,
     recordTeamPerformance, reverseTeamPerformance, getUpgradeUnits, getTeamPerfUnits,
+    distributeBlindBoxReward,
     settleParityRewards:(...args) => transaction(() => settleParityRewards(...args)),
     settleA10Pool:(...args) => transaction(() => settleA10Pool(...args)), profile, summary, getTeamStatsView, teamActivationBreakdown, TEAM_LEVELS };
 }

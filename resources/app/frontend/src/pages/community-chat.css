@@ -66,6 +66,10 @@
 .sx-image-open { display:block; border:0; padding:0; background:transparent; border-radius:10px; cursor:zoom-in; }
 .sx-image-unavailable { display:grid; place-content:center; gap:8px; width:220px; min-height:120px; max-width:100%; padding:16px; text-align:center; color:var(--muted-foreground); font-size:12px; }
 .sx-image-unavailable button { color:var(--primary); border:1px solid currentColor; border-radius:8px; padding:6px 10px; background:transparent; cursor:pointer; }
+.sx-message-bubble-video { padding:4px; white-space:normal; }
+.sx-message-video { display:block; width:260px; max-width:100%; max-height:220px; border-radius:10px; background:#141827; }
+.sx-video-unavailable { display:grid; place-content:center; gap:8px; width:260px; min-height:130px; max-width:100%; padding:16px; text-align:center; color:var(--muted-foreground); font-size:12px; }
+.sx-video-unavailable button { color:var(--primary); border:1px solid currentColor; border-radius:8px; padding:6px 10px; background:transparent; cursor:pointer; }
 .sx-chat-image-preview { max-width:min(900px,calc(100vw - 24px)); padding:48px 12px 12px; }
 .sx-chat-image-preview > img { display:block; max-width:100%; max-height:calc(100dvh - 160px); margin:0 auto; object-fit:contain; }
 .sx-message.is-mine .sx-message-bubble { background:#ebe2ff; color:#4f3780; border-color:#e5dafa; border-radius:13px 3px 13px 13px; }

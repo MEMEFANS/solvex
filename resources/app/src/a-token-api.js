@@ -145,7 +145,7 @@ export function createATokenApi({
         withdrawEnabled: false,
         rules: SOLVEX_RULES,
         assetMode: 'platform',
-        staking: Object.values(stakingService.STAKE_PLANS).map(p => ({
+        staking: (stakingService ? Object.values(stakingService.STAKE_PLANS) : []).map(p => ({
           ...p, minUnits: undefined, maxUnits: undefined,
           minCoins: p.minUnits ? formatATokenDisplay(p.minUnits) : '',
           maxCoins: p.maxUnits ? formatATokenDisplay(p.maxUnits) : '',
@@ -219,7 +219,7 @@ export function createATokenApi({
         // 用 service.present() 的完整字段覆盖（含 remaining/progressPct/label/flexible 等）
         // 矿机功能已下线，不再下发矿机数据
         prof.miners = [];
-        prof.stakes = stakingService.present(session.address);
+        prof.stakes = stakingService?.present?.(session.address) || [];
         prof.liquidity = aTokenService.liquidityStatus();
         // 算力节点 / 甲区乙区余额 / 待领取总览（P1 新链路）
         try { prof.nodes = nodeService?.present?.(session.address) || []; } catch { prof.nodes = []; }
@@ -269,7 +269,7 @@ export function createATokenApi({
         } catch (e) { return sendError(res, e); }
       }
       if (isGet && pathname === '/api/a-token/stakes') {
-        return send(res, 200, { stakes: stakingService.present(session.address) });
+        return send(res, 200, { stakes: stakingService?.present?.(session.address) || [] });
       }
       // 算力节点总览：档位口径 + 甲乙区余额 + 本人节点仓位
       if (isGet && pathname === '/api/a-token/nodes') {
@@ -290,8 +290,13 @@ export function createATokenApi({
         const sp = new URLSearchParams(request.url?.split('?')[1] || '');
         const status = String(sp.get('status') || 'pending');
         const limit = Math.min(Math.max(Number(sp.get('limit')) || 200, 1), 1000);
+        const history = status === 'all' ? walletService.database.listAllATokenPendingRewards(session.address, limit) : null;
         return send(res, 200, {
-          pending: pendingService.list(session.address, status, limit),
+          pending: history ? history.map(row => {
+            if (row.bizType !== 'team' || row.sourceAmountUnits || !row.sourcePendingId) return row;
+            const source = walletService.database.getATokenPendingReward(row.sourcePendingId);
+            return source ? { ...row, sourceAmountUnits: source.amountUnits } : row;
+          }) : pendingService.list(session.address, status, limit),
           summary: pendingService.summary(session.address),
         });
       }

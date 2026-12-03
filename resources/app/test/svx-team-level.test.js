@@ -217,4 +217,24 @@ fixture(({ db, at, pending, team, fund, link, upgrade, perf, activate, now, clai
   console.log('  ✓ 无效会员拦截直推与级差');
 });
 
+// 盲盒开盒额计团队业绩，领取的日收益触发直推与级差；奖励上级仍须有有效矿池。
+fixture(({ db, pending, team, fund, link, upgrade, perf, activate, now }) => {
+  const grand = fund(41), parent = fund(42), child = fund(43);
+  link(parent, grand); link(child, parent);
+  upgrade(parent, 1000); upgrade(grand, 3000); perf(child, 30000, 'blindbox_level_perf');
+  activate(parent); activate(grand);
+  team.snapshot(parent); team.snapshot(grand); team.snapshot(child);
+  const performance = team.recordTeamPerformance(child, {bizType:'blindbox',bizId:'blindbox_perf',amountUnits:A(300).toString(),occurredAt:now});
+  assert.equal(performance.recorded,2);
+  assert.equal(team.getTeamPerfUnits(parent),A(30300));
+  const source = pending.createReward({wallet:child,bizType:'blindbox',bizId:'blindbox_claim_source',periodKey:'d0',amountUnits:A(100).toString(),availableAt:now,expiresAt:now+86400000});
+  pending.claim(child,source.id);
+  const parentRewards=db.listATokenTeamRewards(parent,50).filter(r=>r.kind.startsWith('blindbox_'));
+  const grandRewards=db.listATokenTeamRewards(grand,50).filter(r=>r.kind.startsWith('blindbox_'));
+  assert.deepEqual(parentRewards.map(r=>[r.kind,BigInt(r.amountUnits)]),[['blindbox_direct',A(10)],['blindbox_level_diff',A(5)]]);
+  assert.deepEqual(grandRewards.map(r=>[r.kind,BigInt(r.amountUnits)]),[['blindbox_level_diff',A(5)]]);
+  assert.equal(pending.list(parent).filter(row=>row.bizType==='team').length,2);
+  console.log('  ✓ 盲盒团队业绩、领取后直推/级差奖励及矿池有效资格');
+});
+
 console.log('svx-team-level tests passed: dual-condition, team performance reversal, level diff, pending idempotency, parity rules');

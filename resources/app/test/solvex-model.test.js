@@ -50,8 +50,8 @@ try {
  now+=5*DAY; pending.claim(user,principal.id); assert.equal(db.getATokenNode(opened.id).status,'completed');
  const e=energy.grantEnergy(user,'1000',{requestId:'energy_test_1',reason:'工作室测试'});
  assert.equal(energy.grantEnergy(user,'1000',{requestId:'energy_test_1',reason:'工作室测试'}).id,e.id); assert.throws(()=>energy.stake(user,'current','100'),/质押套餐无效/);
- now+=DAY; energy.processAll(); let er=pending.list(user).find(r=>r.bizId===e.id); assert.equal(BigInt(er.amountUnits),A(10)); pending.claim(user,er.id);
- now+=99*DAY; energy.processAll(); const ev=energy.present(user).find(r=>r.id===e.id); assert.equal(ev.status,'completed'); assert.equal(ev.totalEarned,'1000.0'); assert.equal(ev.interestEarned,'0');
+ now+=DAY; energy.processAll(); let er=pending.list(user).find(r=>r.bizId===e.id); assert.equal(BigInt(er.amountUnits),A(1000)/30n); pending.claim(user,er.id);
+ now+=29*DAY; energy.processAll(); const ev=energy.present(user).find(r=>r.id===e.id); assert.equal(ev.status,'completed'); assert.equal(ev.days,30); assert.equal(ev.totalEarned,'1000.0'); assert.equal(ev.interestEarned,'0');
  const box=blind.join({wallet:user,refId:'box1'}); assert.equal(pending.list(user).filter(r=>r.bizId===box.id).length,0); now+=DAY; blind.processDue(); const br=pending.list(user).find(r=>r.bizId===box.id); assert.equal(BigInt(br.amountUnits),A(10)); assert.equal(br.availableAt,now);
  db.creditATokenZone({wallet:user,zone:'alpha',units:A(2000).toString(),bizType:'test',refId:'drive-alpha'}); db.creditATokenZone({wallet:user,zone:'beta',units:A(2000).toString(),bizType:'test',refId:'drive-beta'}); const ent=drive.enterPool({wallet:user,amount:'100'}); assert.equal(ent.durationHours,24); assert.throws(()=>drive.enterPool({wallet:user,amount:'100'}),/每日仅/); assert.equal(drive.overview(user).usedToday,true);
  now+=DAY; drive.releaseDue(); assert.equal(BigInt(db.getATokenUsableQuota(user).releasedUnits),A(200)); const e2=drive.enterPool({wallet:user,amount:'100'}); assert.equal(e2.durationHours,48); assert.equal(drive.durationHoursFor(ent.createdAt,now+50*DAY),720);
@@ -60,6 +60,6 @@ try {
  assert.equal(db.listATokenShareholderPoolsByTier('t1000',100).some(p=>p.status==='settled'),false);
  now+=30*DAY; shareholders.distributeClosedPools(); assert.ok(!db.getActiveATokenShareholderMember(user),'30天未达到V3撤回');
  assert.equal(team.settleParityRewards().settled,false);
- console.log('PASS Solvex: supply/LP gate, pool daily interest/principal, expiry/idempotency, energy 100 releases, blindbox UTC day, drive schedule/daily cap, shareholder reserve/deadline.');
+ console.log('PASS Solvex: supply/LP gate, pool daily interest/principal, expiry/idempotency, 30-day energy releases, blindbox UTC day, drive schedule/daily cap, shareholder reserve/deadline.');
 } finally {closeDatabase(root); fs.rmSync(root,{recursive:true,force:true});}
 

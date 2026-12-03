@@ -27,9 +27,12 @@ try{
    const name=path.basename(url.pathname);loads.push(name);
    request.respond({contentType:'text/javascript; charset=utf-8',body:fs.readFileSync(path.join(publicDir,'js',name),'utf8')});
  });
- await page.goto('http://i18n.test/');await page.waitForFunction(()=>!!window.I18n);
+ await page.goto('http://i18n.test/');
+ // English is the default: the page localizes without any manual switch.
+ await page.waitForFunction(()=>window.I18n&&window.I18n.current==='en');
+ assert(loads.includes('i18n-zh-en.js'),'English default must load the dictionary');
+ await page.evaluate(()=>I18n.set('zh'));
  const original=await page.evaluate(()=>({texts:Array.from(document.querySelectorAll('body *')).filter(e=>e.children.length===0).map(e=>e.textContent),title:document.title,placeholder:document.querySelector('input').placeholder,script:document.getElementById('payload').textContent}));
- assert(!loads.includes('i18n-zh-en.js'),'Chinese startup must not load dictionaries');
  for(const lang of ['en','zh-TW','ja','ko','ru','es','en','ja','zh']){
    assert(await page.evaluate(l=>I18n.set(l),lang),'Language switch failed: '+lang);
    assert.equal(await page.evaluate(()=>I18n.current),lang);

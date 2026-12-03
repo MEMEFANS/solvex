@@ -13,6 +13,7 @@ import './ui-refinement.css';
 import './ui-system.css';
 import './mobile-experience.css';
 import './logo-surfaces.css';
+import './svx-chart.css';
 document.body.classList.add('solvex-react');
 installPerformanceMetrics();
 // 移动端锁定整页缩放：iOS Safari 忽略 user-scalable=no，需要拦掉 pinch 手势事件

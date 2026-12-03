@@ -31,7 +31,7 @@ export function createPoolFixture() {
     const api = createFundsAdminApi({walletService:wallet,nodeService:nodes,stakingService:energy,payoutService:{status:()=>({enabled:false})},
       getToken:()=>state.token,send:(res,status,payload)=>Object.assign(res,{status,payload}),
       readBody:async req=>{state.reads++; return req.body;},isSameOrigin:req=>!req.headers.origin || req.headers.origin==='https://funds.test',allowRequest:()=>true});
-    Object.assign(state,{wallet,db,at,pending,team,nodes,referrals,api});
+    Object.assign(state,{wallet,db,at,pending,team,nodes,energy,referrals,api});
   }
   state.request = async (body, {method=body?'POST':'GET',headers={'x-wallet-admin-token':state.token,'x-funds-ui-version':'2'},route='pool-grants'}={}) => {
     const uri = '/api/wallet/admin/' + route, res={setHeader(){}};

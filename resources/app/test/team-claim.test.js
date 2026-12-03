@@ -70,8 +70,13 @@ try{
  pending.claim(child,interest.id);assert.equal(count(),oldCount,'No reward for inactive upline');
  db.db.prepare("UPDATE a_token_nodes SET status='active' WHERE wallet=?").run(parent);
  // The public claim-all API must trigger exactly the same accounting as a single claim.
+ let apiWallet=child;
  const api=createATokenApi({aTokenService:at,walletService:wallet,pendingService:pending,teamService:team,
-  getSession:()=>({address:child}),readBody:async r=>r.body,send:(res,status,payload)=>Object.assign(res,{status,payload})});
+  getSession:()=>({address:apiWallet}),readBody:async r=>r.body,send:(res,status,payload)=>Object.assign(res,{status,payload})});
+ const getHistory=async()=>{const res={};await api.handle({method:'GET',headers:{},url:'/api/a-token/pending?status=all&limit=1000'},res,'/api/a-token/pending');return res;};
+ let history=await getHistory();assert.equal(history.status,200);assert(history.payload.pending.some(r=>r.bizType==='node'&&r.status==='claimed'),'all-history API includes claimed personal rewards');
+ apiWallet=parent;history=await getHistory();assert(history.payload.pending.some(r=>r.bizType==='team'&&r.status==='claimed'&&r.sourceAmountUnits),'all-history API includes claimed team reward calculation details');
+ apiWallet=child;
  for(let i=0;i<2;i++)pending.createReward({wallet:child,bizType:'node',bizId:'batch_'+i,periodKey:'interest_'+now,amountUnits:A(10).toString(),availableAt:now,expiresAt:now+DAY});
  const request=async()=>{const res={};await api.handle({method:'POST',headers:{},body:{},url:'/api/a-token/pending/claim-all'},res,'/api/a-token/pending/claim-all');return res;};
  const batch=await request();assert.equal(batch.status,200,JSON.stringify(batch.payload));

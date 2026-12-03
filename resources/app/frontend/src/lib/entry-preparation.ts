@@ -8,13 +8,11 @@ import { readRoute } from './routes';
 // Private data starts only after the wallet runtime confirms authentication.
 export function prepareEntry() {
   const prepare = () => {
-    const { page, section } = readRoute();
+    const { page } = readRoute();
     const load = routeModules[page as keyof typeof routeModules];
     if (load) void load().catch(() => {});
-    const dataPage = page === 'earn' ? section === 'matchpool' ? 'play' : section === 'staking' ? 'miner' : section || 'miner' : page;
-    if (page === 'earn' && ['blindbox', 'play'].includes(dataPage)) void routeModules[dataPage as 'blindbox' | 'play']().catch(() => {});
-    void prefetchPublicPageData(dataPage);
-    if (walletSnapshot().authenticated) void prefetchPageData(dataPage, { foreground: true });
+    void prefetchPublicPageData(page);
+    if (walletSnapshot().authenticated) void prefetchPageData(page, { foreground: true });
   };
   prepare();
   window.addEventListener('walletstatechange', prepare);

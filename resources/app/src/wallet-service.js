@@ -114,11 +114,9 @@ export function createWalletService(options = {}) {
   function setWithdrawalQuotaHook(hook) { withdrawalQuotaHook = hook || null; }
   let withdrawalFeePolicy = null;
   function setWithdrawalFeePolicy(policy) { withdrawalFeePolicy = policy || null; }
-  // 设备限制钩子（device-service 注入）：登录签名通过后、建立会话前校验并绑定设备
-  let deviceGuard = null;
-  let registrationGuard = null;
-  function setRegistrationGuard(guard) { registrationGuard = guard; }
-  function setDeviceGuard(guard) { deviceGuard = guard || null; }
+  // 体验额度钩子（leverage-credit-service 注入）：额度不可提现，提现校验时扣减 credit_limit
+  let leverageCreditProvider = null;
+  function setLeverageCreditProvider(provider) { leverageCreditProvider = provider || null; }
   // 运行时拉黑：写入持久化名单 + 立即失效该钱包所有登录会话（客服检测到攻击载荷时调用）
   function blockWallet(address, reason = '') {
     const key = String(address || '').trim().toLowerCase();
@@ -166,7 +164,7 @@ export function createWalletService(options = {}) {
     const tokenContract = item.tokenContract || item.usdcContract;
     if (!id || !chainId || !isAddress(String(tokenContract || ''))) return null;
     const config = {
-      id, name:String(item.name || id), chainId,
+      id, kind:'evm', name:String(item.name || id), chainId,
       chainIdHex:`0x${chainId.toString(16)}`,
       rpcUrl:String(item.rpcUrl || '').trim(),
       browserRpcUrl:String(item.browserRpcUrl || item.rpcUrl || '').trim(),
@@ -538,6 +536,8 @@ export function createWalletService(options = {}) {
   }
 
   function publicConfig() {
+    const publicNetworks = [...networks.values()].filter(network => network.public);
+    const depositNetwork = publicNetworks[0] || null;
     return {
       depositAddress,
       depositEnabled: Boolean(depositAddress && networks.size),
@@ -547,6 +547,9 @@ export function createWalletService(options = {}) {
       // 提现规则下发给前端做提示与预校验（后端仍会强制校验，前端仅体验优化）
       usdtMultipleOfTen: Boolean(state.withdrawalAutomation.usdtMultipleOfTen),
       minWithdrawalUsdt: 1,
+      // 当前公网充值网络（BSC），前端据此渲染充值地址与浏览器链接
+      depositNetwork: depositNetwork?.id || '',
+      depositNetworkKind: depositNetwork?.kind || '',
       bridge:bridgeService?.publicConfig() || { enabled:false, settlementNetwork:'' },
       // RPC endpoints are used by the connected wallet only for chain switching;
       // server verification endpoints remain private implementation details.
@@ -559,6 +562,7 @@ export function createWalletService(options = {}) {
   // 2026-10-24：充值页钱包余额原先由浏览器直连公共 RPC 读取，部分网络环境不可达导致一直「读取失败」，
   // 改为服务端经内部 provider（已带代理/容错）代查，前端只调本站 API。
   async function readTokenBalance(networkId, address) {
+    const selected = (networkId && networks.get(String(networkId).toLowerCase())) || [...networks.values()].find(n => n.public);
     const target = String(address || '').trim().toLowerCase();
     if (!/^0x[0-9a-f]{40}$/.test(target)) throw new Error('地址格式无效');
     const network = (networkId && networks.get(networkId)) || [...networks.values()].find(n => n.public);
@@ -999,7 +1003,7 @@ export function createWalletService(options = {}) {
     const address = normalizeAddress(wallet);
     await reconcilePending(address);
     const user = ensureUser(address);
-    return {
+    const profileData = {
       address: user.address,
       level: user.level || 1,
       balances: Object.fromEntries(Object.entries(assets).map(([symbol, asset]) => [
@@ -1015,17 +1019,22 @@ export function createWalletService(options = {}) {
         .filter(record => record.kind !== 'referral' && record.kind !== 'start' && record.kind !== 'redeem' && record.kind !== 'adjust')
         .map(presentAiManagedReward),
     };
+    // 体验额度摘要（无生效账户返回 hasAccount=false，前端据此隐藏）
+    if (leverageCreditProvider) {
+      try { profileData.leverageCredit = leverageCreditProvider(user.address); } catch { /* 额度读取失败不影响主资产数据 */ }
+    }
+    return profileData;
   }
 
   // 敏感操作（提现/互转）钱包签名确认：personal_sign 纯文本，含时间戳防重放
   function verifyOperationSignature({ address, message, signature, freshMs = 5 * 60_000 }) {
     if (!message || !signature) throw new Error('缺少钱包签名确认，请重新操作');
-    let recovered;
-    try { recovered = verifyMessage(message, String(signature)); }
-    catch { throw new Error('钱包签名验证失败，请重新签名'); }
     const owner = normalizeAddress(address);
     assertAccountAllowed(owner);
-    if (!owner || normalizeAddress(recovered).toLowerCase() !== owner.toLowerCase()) {
+    let signer;
+    try { signer = normalizeAddress(verifyMessage(message, String(signature))); }
+    catch { throw new Error('钱包签名验证失败，请重新签名'); }
+    if (!owner || signer.toLowerCase() !== owner.toLowerCase()) {
       throw new Error('钱包签名与当前账户不一致');
     }
     const m = /时间[:：]\s*(\d{13})/.exec(String(message));
@@ -1057,11 +1066,11 @@ export function createWalletService(options = {}) {
       signature: String(body.signature ?? ''),
     });
     const owner = normalizeAddress(wallet);
+    const asset = assetConfig(body.asset);
     if (body.address && normalizeAddress(body.address).toLowerCase() !== owner.toLowerCase()) {
       throw new Error('提现地址必须与当前连接钱包一致');
     }
     const target = owner;
-    const asset = assetConfig(body.asset);
     const network = networkConfig(body.network, { publicOnly:true });
     const requestId = String(body.requestId || '').trim();
     if (!REQUEST_ID.test(requestId)) throw new Error('提现请求编号格式不正确');
@@ -1085,7 +1094,7 @@ export function createWalletService(options = {}) {
     ));
     if (existing) {
       if (existing.asset !== asset.symbol || existing.amountUnits !== amountUnits.toString()
-        || existing.network !== network.id || existing.address.toLowerCase() !== target.toLowerCase()) {
+        || existing.network !== network.id || String(existing.address) !== String(target)) {
         throw Object.assign(new Error('该提现请求编号已用于另一笔申请'), { code:'IDEMPOTENCY_CONFLICT', statusCode:409 });
       }
       return presentWithdrawal(existing);
@@ -1101,6 +1110,24 @@ export function createWalletService(options = {}) {
     // 跟单提现额度：仅 USDT 提现占用；未跟单用户 hook 内直接放行
     if (asset.symbol === 'USDT' && withdrawalQuotaHook?.assert) withdrawalQuotaHook.assert(owner, amountUnits);
     const feeUnits = asset.symbol === 'USDT' ? amountUnits * BigInt(withdrawalFeePolicy?.rateBps || 0) / 10000n : 0n;
+    // 体验额度锁定：可提现 USDT = 真实余额 − 生效中额度账户的 credit_limit（不足按 0）。
+    // 平台发放的额度不是本金，不能提走；仅自有充值与盈利可提。
+    if (asset.symbol === 'USDT' && leverageCreditProvider) {
+      try {
+        const summary = leverageCreditProvider(owner);
+        if (summary?.hasAccount && summary?.status === 'active') {
+          const lockedUnits = BigInt(summary.creditLimitUnits || '0');
+          const realUnits = BigInt(ensureUser(owner).balances.USDT || '0');
+          const withdrawable = realUnits > lockedUnits ? realUnits - lockedUnits : 0n;
+          if (amountUnits + feeUnits > withdrawable) {
+            throw new Error('可提现余额不足：平台体验额度不可提现，仅可提取自有资金与盈利部分');
+          }
+        }
+      } catch (error) {
+        if (/体验额度不可提现/.test(String(error?.message || ''))) throw error;
+        // 额度服务异常不阻断提现（保持原有提现能力）
+      }
+    }
     subtractBalance(owner, asset.symbol, amountUnits + feeUnits);
     if (asset.symbol === 'USDT' && withdrawalQuotaHook?.consume) withdrawalQuotaHook.consume(owner, amountUnits);
     const record = {
@@ -1399,6 +1426,51 @@ export function createWalletService(options = {}) {
     return presentAssetAdjustment(adjustment, asset.decimals);
   }
 
+  // 体验额度资金变动：直接增/减 USDT 余额，并写一条带 bizType 的资金流水（balance_adjustments）。
+  // refId 作为幂等键：同一账户同一操作重复调用不会重复变动余额。
+  // 额度发放/关闭/强平属于系统资金动作，封禁账户也要能关闭/强平，故 ignoreBlock。
+  function applyLeverageCredit({ wallet, amountUnits, bizType, refId = '', note = '' } = {}) {
+    const address = normalizeAddress(wallet);
+    const biz = String(bizType || '').trim();
+    if (!/^[a-z][a-z0-9_]{2,60}$/.test(biz)) throw new Error('资金流水类型不正确');
+    const raw = String(amountUnits ?? '').trim();
+    if (!/^-?\d+$/.test(raw)) throw new Error('额度变动金额格式不正确');
+    const amount = BigInt(raw);
+    if (amount === 0n) return null;
+    const requestId = String(refId || `lvg_${Date.now().toString(36)}`).slice(0, 80);
+    if (!REQUEST_ID.test(requestId)) throw new Error('额度变动请求编号格式不正确');
+    const id = `adj_${requestId}`;
+    const existing = database.adjustmentById(id);
+    if (existing) {
+      if (String(existing.wallet || '').toLowerCase() !== address.toLowerCase() || String(existing.amountUnits) !== amount.toString()) {
+        throw Object.assign(new Error('该请求编号已用于另一笔额度变动'), { code:'IDEMPOTENCY_CONFLICT', statusCode:409 });
+      }
+      return presentBalanceAdjustment(existing);
+    }
+    const user = ensureUser(address, { ignoreBlock:true });
+    const previousBalance = String(user.balances.USDT || '0');
+    const previousUpdatedAt = user.updatedAt;
+    if (amount > 0n) addBalance(address, 'USDT', amount);
+    else {
+      const debit = -amount;
+      if (BigInt(previousBalance) < debit) throw new Error('平台账户余额不足');
+      subtractBalance(address, 'USDT', debit);
+    }
+    const adjustment = {
+      id, wallet:user.address, asset:'USDT', amountUnits:amount.toString(),
+      type:biz, bizType:biz,
+      reason:String(note || '').slice(0, 120),
+      adminUsername:'leverage-credit', createdAt:nowIso(),
+    };
+    try { database.applyBalanceAdjustment(user, adjustment); }
+    catch (error) {
+      user.balances.USDT = previousBalance;
+      user.updatedAt = previousUpdatedAt;
+      throw error;
+    }
+    return presentBalanceAdjustment(adjustment);
+  }
+
   function presentBalanceAdjustment(record) {
     return {
       id:record.id, wallet:record.wallet, asset:record.asset,
@@ -1466,6 +1538,11 @@ export function createWalletService(options = {}) {
     if (!record) throw new Error('提现申请不存在');
     if (!['pending_auto', 'processing', 'signed', 'broadcast'].includes(record.status)) return null;
     if (record.status === 'pending_auto') {
+      if (record.txHash) {
+        record.status = record.rawTransaction && !record.broadcastAt ? 'signed' : 'broadcast';
+        saveState();
+        return { ...record };
+      }
       record.status = 'processing';
       record.attempts = (Number(record.attempts) || 0) + 1;
       record.processingAt = nowIso();
@@ -1629,10 +1706,20 @@ export function createWalletService(options = {}) {
   }
 
   // 瞬时失败（链上 revert、RPC 抖动、报价暂不可用）时回到待出款队列自动重试，不退款
-  function requeuePayout(id, { reason = '' } = {}) {
+  function requeuePayout(id, { reason = '', chainFailed = false, failedTxHash = '' } = {}) {
     const record = state.withdrawals.find(item => item.id === String(id || ''));
     if (!record) throw new Error('提现申请不存在');
     if (!['processing', 'signed', 'broadcast'].includes(record.status)) return presentWithdrawal(record);
+    if (record.txHash && !(chainFailed && failedTxHash === record.txHash)) {
+      return recordFailedPayout(id, reason || '交易结果待确认，保留原交易核对');
+    }
+    if (record.txHash) {
+      record.payoutAttemptHistory ||= [];
+      record.payoutAttemptHistory.push({ txHash:record.txHash, nonce:record.nonce,
+        routeTool:record.routeTool, sourceNetwork:record.sourceNetwork,
+        signedAt:record.signedAt, broadcastAt:record.broadcastAt,
+        reverted:true, recordedAt:nowIso() });
+    }
     record.lastFailReason = String(reason || '').slice(0, 300);
     record.status = 'pending_auto';
     record.reason = '出款遇到临时问题，系统正在自动重试';
@@ -1651,6 +1738,7 @@ export function createWalletService(options = {}) {
     const record = state.withdrawals.find(item => item.id === String(id || ''));
     if (!record) throw new Error('提现申请不存在');
     if (!['processing', 'signed', 'broadcast'].includes(record.status)) return presentWithdrawal(record);
+    if (record.txHash) return recordFailedPayout(id, reason || '交易结果待确认，保留原交易核对');
     record.lastFailReason = String(reason || '').slice(0, 300);
     record.status = 'pending_funds';
     record.reason = '出款钱包余额不足，等待平台补币后放行';
@@ -1685,6 +1773,7 @@ export function createWalletService(options = {}) {
       record.txHash = txHash;
       record.processedAt = nowIso();
     } else if (action === 'release' || action === 'retry') {
+      if (record.txHash && !record.chainFailed) throw new Error('该提现已有链上交易，需先核对原交易，不能重新出款');
       const canRetryFailed = record.status === 'payout_failed' && (!record.txHash || record.chainFailed);
       if (record.status !== 'pending_review' && record.status !== 'pending_funds' && !canRetryFailed) throw new Error('该提现申请不能进入自动出款队列');
       record.status = 'pending_auto';
@@ -1728,7 +1817,7 @@ export function createWalletService(options = {}) {
       throw new Error('缺少登录签名所需的参数');
     }
 
-    // 1. 验证签名
+    // 1. 验证签名：从 personal_sign 签名中恢复 EVM 地址
     let recovered;
     try {
       recovered = verifyMessage(message, String(signature));
@@ -1747,18 +1836,7 @@ export function createWalletService(options = {}) {
     }
     delete state.pendingLogins[checksum.toLowerCase()];
 
-    // 3. 设备限制：首次建立会话时绑定设备；超限抛错且不创建会话
-    if (deviceGuard) {
-      const key = checksum.toLowerCase();
-      deviceGuard.assertAndBind({
-        address: checksum,
-        device: loginData.device,
-        walletCreatedAt: state.users[key]?.createdAt || null,
-      });
-    }
-
-    registrationGuard?.register({ address:checksum, ip:networkContext.ip, existingUser:Boolean(state.users[checksum.toLowerCase()]) });
-    // 4. 生成会话 token
+    // 3. 生成会话 token
     ensureUser(checksum);
     const token = crypto.randomBytes(32).toString('hex');
     const expiresAt = Date.now() + sessionTtlMs;
@@ -1958,6 +2036,7 @@ export function createWalletService(options = {}) {
     adminCreditTestBalance,
   adminCreditAsset,
   adminDebitAsset,
+    applyLeverageCredit,
     adminSetUserLevel,
     setUserLevel,
     adminListBalanceAdjustments,
@@ -2002,8 +2081,7 @@ export function createWalletService(options = {}) {
     requestWithdrawal,
     setWithdrawalQuotaHook,
     setWithdrawalFeePolicy,
-    setDeviceGuard,
-    setRegistrationGuard,
+    setLeverageCreditProvider,
     verifyOperationSignature,
     submitDeposit,
     reconcileOnchainDeposits,

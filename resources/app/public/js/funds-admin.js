@@ -2,7 +2,7 @@
   const byId = id => document.getElementById(id);
   let credential = '', revision = 0, tab = 'withdrawals', automation = {}, creditRequest = null;
   let withdrawalsRevision = 0, creditsRevision = 0;
-  const tabs = ['withdrawals','credits','assets','pools','miners'];
+  const tabs = ['withdrawals','credits','assets','pools','miners','studio'];
   if (tabs.includes(location.hash.slice(1))) tab = location.hash.slice(1);
   function renderTab() {
     for (const target of tabs) { byId(`funds-${target}`).hidden = target !== tab; const button = byId(`funds-tab-${target}`); button.classList.toggle('secondary', target !== tab); button.setAttribute('aria-pressed', String(target === tab)); }
@@ -10,6 +10,7 @@
   const operationRequests = new Map();
   const operationBusy = new Set();
   let poolConfig = null, poolsRevision = 0;
+  let studioRevision = 0, studioQuery = null, studioView = 'members', studioPage = 1, studioMember = '';
   // Remove the former page's saved secret. This console keeps credentials in memory only.
   try { sessionStorage.removeItem('wd_admin_token'); } catch {}
   const labels = { pending_review:'待人工审核', pending_funds:'待补款放行', pending_auto:'自动队列', processing:'准备出款', signed:'等待广播', broadcast:'链上确认中', payout_failed:'出款失败', paid:'已支付', rejected:'已拒绝', failed:'失败', refunded:'已退回' };
@@ -19,7 +20,11 @@
     byId('funds-token').value = ''; byId('funds-login').hidden = false; byId('funds-app').hidden = true; byId('funds-lock').hidden = true;
     byId('funds-withdrawals-body').replaceChildren(); byId('funds-daily-summary-body').replaceChildren(); byId('funds-credits-body').replaceChildren(); byId('funds-credit-form').reset(); byId('funds-settings-form').reset();
     byId('funds-assets-body').replaceChildren(); byId('funds-miners-body').replaceChildren(); byId('funds-asset-form').reset(); byId('funds-miner-form').reset();
+    updateEnergyPreview();
     poolsRevision++; poolConfig = null; byId('funds-pools-body').replaceChildren(); byId('funds-pool-form').reset(); updatePoolPreview();
+    studioRevision++; studioQuery = null; studioView = 'members'; studioPage = 1; studioMember = '';
+    byId('funds-studio-form').reset(); byId('funds-studio-results').hidden = true;
+    byId('funds-studio-body').replaceChildren(); byId('funds-studio-summary').textContent = ''; byId('funds-studio-view-note').textContent = '';
   }
   async function api(path, options = {}) {
     if (!credential) throw new Error('请先验证资金管理权限');
@@ -93,7 +98,67 @@
     else if (tab === 'assets') await loadAssets();
     else if (tab === 'pools') await loadPools();
     else if (tab === 'miners') await loadMiners();
+    else if (tab === 'studio') { if (studioQuery) await loadStudio(studioView,studioPage,studioMember,false); }
     else { await loadSettings(); await loadDailySummary(); await loadWithdrawals(); }
+  }
+  const studioViews = {
+    members:['钱包地址','真实充值','自开矿池','后台赠送矿池','明细'],
+    deposits:['入账时间（北京时间）','钱包地址','网络','已入账金额','链上交易哈希'],
+    pools:['开池时间（北京时间）','钱包地址','矿种 / 来源','份数','本金','状态','到期时间（北京时间）','矿池编号'],
+  };
+  const reportDate = value => new Date(value).toLocaleString('zh-CN', { timeZone:'Asia/Shanghai', hour12:false });
+  const poolTotal = p => `${p.count} 份 / ${p.principalSvx} SVX（其中生效 ${p.activeCount} 份 / ${p.activePrincipalSvx} SVX）`;
+  async function loadStudio(view='members',page=1,member='', reportError=true) {
+    const current = ++studioRevision;
+    const params = new URLSearchParams({...studioQuery,view,page:String(page),member});
+    try {
+      const data = await api('studio-report?' + params.toString());
+      if (current !== studioRevision) return;
+      studioView = view; studioPage = page; studioMember = member;
+      byId('funds-studio-results').hidden = false;
+      if (data.summary) {
+        const s=data.summary;
+        byId('funds-studio-summary').textContent = data.found
+          ? `${s.wallets} 个钱包 · ${s.depositingWallets} 个有真实充值 · ${s.depositCount} 笔共 ${s.depositUsdt} USDT｜自开：${poolTotal(s.self)}｜赠送：${poolTotal(s.gift)}`
+          : '未找到该钱包的注册记录';
+      }
+      for (const name of Object.keys(studioViews)) {
+        const button=byId(`funds-studio-${name}`);
+        button.classList.toggle('secondary',name!==view);
+        button.setAttribute('aria-pressed',String(name===view));
+      }
+      const head=byId('funds-studio-head'), body=byId('funds-studio-body');
+      head.replaceChildren(...studioViews[view].map(label=>{const th=document.createElement('th');th.scope='col';th.textContent=label;return th;}));
+      body.replaceChildren();
+      byId('funds-studio-view-note').textContent = member ? `只看钱包 ${member}。点击上方标签可查看全部。` : '';
+      for (const item of data.items) {
+        const row=document.createElement('tr');
+        if (view==='members') {
+          cell(row,item.wallet,'wallet'); cell(row,`${item.depositCount} 笔 / ${item.depositUsdt} USDT`);
+          cell(row,poolTotal(item.self)); cell(row,poolTotal(item.gift));
+          const buttons=document.createElement('div'); buttons.className='tabs'; cell(row,'').append(buttons);
+          action(buttons,'充值','secondary',()=>void loadStudio('deposits',1,item.wallet));
+          action(buttons,'矿池','secondary',()=>void loadStudio('pools',1,item.wallet));
+        } else if (view==='deposits') {
+          cell(row,reportDate(item.confirmedAt)); cell(row,item.wallet,'wallet'); cell(row,item.network); cell(row,`${item.amountUsdt} USDT`); cell(row,item.txHash,'wallet');
+        } else {
+          cell(row,reportDate(item.startedAt)); cell(row,item.wallet,'wallet');
+          cell(row,`${({copper:'铜矿',silver:'银矿',gold:'金矿'})[item.type] || '矿池'} / ${item.source==='gift'?'后台赠送':'用户自开'}`);
+          cell(row,`${item.quantity} 份`); cell(row,`${item.principalSvx} SVX`);
+          cell(row,({active:'生效中',expired:'已到期',completed:'已结算'})[item.status] || item.status);
+          cell(row,reportDate(item.expiresAt)); cell(row,item.id,'wallet');
+        }
+        body.append(row);
+      }
+      if (!data.items.length) empty(body,studioViews[view].length,'本次查询没有匹配记录');
+      byId('funds-studio-page').textContent = `第 ${page} 页`;
+      byId('funds-studio-previous').disabled = !data.hasPrevious;
+      byId('funds-studio-next').disabled = !data.hasNext;
+    } catch (error) {
+      if (current !== studioRevision) return;
+      if (!reportError) throw error;
+      status(error.message,'error');
+    }
   }
   async function loadAssets() {
     const data = await api('asset-adjustments');
@@ -111,10 +176,15 @@
     const body = byId('funds-miners-body'); body.replaceChildren();
     byId('funds-miner-count').textContent = `${data.items?.length || 0} 条记录`;
     for (const item of data.items || []) {
-      const row = document.createElement('tr'); cell(row,date(item.createdAt)); cell(row,item.wallet,'wallet'); cell(row,item.amount + ' SVX');
-      cell(row,item.energy?.id); cell(row,item.reason); cell(row,item.adminUsername); body.append(row);
+      const row = document.createElement('tr'); cell(row,date(item.createdAt)); cell(row,item.wallet,'wallet');
+      cell(row,`${item.amount} SVX × ${item.quantity ?? 1} 份 · 30天`); cell(row,`${item.totalAmount ?? item.amount} SVX`);
+      const ids = item.energyIds || (item.energy?.id ? [item.energy.id] : []);
+      const detail=document.createElement('details'), summary=document.createElement('summary');
+      summary.textContent=`${ids.length} 条持仓记录（${item.quantity ?? 1} 份）`; detail.append(summary);
+      for (const id of ids) { const line=document.createElement('div'); line.textContent=id; detail.append(line); }
+      cell(row,'').append(detail); cell(row,item.reason); cell(row,item.adminUsername); body.append(row);
     }
-    if (!data.items?.length) empty(body,6,'暂无能量充值记录');
+    if (!data.items?.length) empty(body,7,'暂无能量池赠送记录');
   }
   async function submitOperation(event, kind, payload, confirmation) {
     event.preventDefault();
@@ -131,14 +201,30 @@
     try {
       const result = await api(kind === 'asset' ? 'asset-adjustments' : kind === 'pool' ? 'pool-grants' : 'energy-grants',{ method:'POST',body:JSON.stringify({...payload,requestId:pending.requestId}) });
       operationRequests.delete(kind); form.reset();
-      status(kind === 'asset' ? `${result.adjustment.amount} ${payload.asset === 'A' ? 'SVX' : payload.asset} 已${payload.action === 'debit' ? '扣除' : '赠送'}` : kind === 'pool' ? `已赠送 ${result.grant.quantity} 份${result.grant.name}，合计本金 ${result.grant.totalPrincipal} SVX` : '能量已充值','ok');
+      status(kind === 'asset' ? `${result.adjustment.amount} ${payload.asset === 'A' ? 'SVX' : payload.asset} 已${payload.action === 'debit' ? '扣除' : '赠送'}` : kind === 'pool' ? `已赠送 ${result.grant.quantity} 份${result.grant.name}，合计本金 ${result.grant.totalPrincipal} SVX` : `已赠送 ${result.grant.quantity ?? 1} 份能量池，合计额度 ${result.grant.totalAmount ?? result.grant.amount} SVX`,'ok');
       if (kind === 'asset') await loadAssets(); else if (kind === 'pool') { selectPoolType(); await loadPools(); } else await loadMiners();
     } catch (error) { status(error.message,'error'); }
-    finally { operationBusy.delete(kind); if (kind === 'pool') updatePoolPreview(); else button.disabled = false; }
+    finally { operationBusy.delete(kind); if (kind === 'pool') updatePoolPreview(); else if (kind === 'miner') updateEnergyPreview(); else button.disabled = false; }
   }
 
   const unit = 10n ** 18n;
   const svx = value => { const text = (value % unit).toString().padStart(18, '0').replace(/0+$/, ''); return (value / unit).toLocaleString('zh-CN') + (text ? '.' + text : ''); };
+  function energyQuote() {
+    const planId='energy30', days=30;
+    const amount=byId('funds-miner-amount').value.trim(), quantity=byId('funds-miner-quantity').value.trim();
+    if (!/^\d+(?:\.\d{1,18})?$/.test(amount)) throw new Error('每份额度须为正数，最多支持18位小数');
+    const [whole, fraction='']=amount.split('.'), units=BigInt(whole)*unit+BigInt(fraction.padEnd(18,'0'));
+    if (units<=0n) throw new Error('每份能量池额度必须大于0');
+    if (!/^[1-9]\d*$/.test(quantity)) throw new Error('赠送份数须为正整数');
+    const total=units*BigInt(quantity);
+    return {amount,quantity,planId,text:`${quantity} 份能量池 · 每份 ${svx(units)} SVX\n合计额度 ${svx(total)} SVX · ${days}天释放完，每日约3.33%（尾差补齐）${BigInt(quantity)>100n ? '\n合并为一条持仓显示，保留实际份数及每份释放额度' : ''}`};
+  }
+  function updateEnergyPreview() {
+    const preview=byId('funds-miner-preview'), button=byId('funds-miner-submit');
+    if (!byId('funds-miner-amount').value.trim()) {preview.textContent='请填写每份能量池额度和赠送份数';preview.className='pool-preview';button.disabled=true;return;}
+    try {preview.textContent=energyQuote().text;preview.className='pool-preview';button.disabled=operationBusy.has('miner');}
+    catch(error){preview.textContent=error.message;preview.className='pool-preview error';button.disabled=true;}
+  }
   function poolQuote() {
     const plan = poolConfig?.plans?.find(item => item.type === byId('funds-pool-type').value);
     if (!plan) throw new Error('请先读取矿池类型');
@@ -215,15 +301,31 @@
     try { await refresh(); } catch (error) { status(error.message, 'error'); }
   });
   byId('funds-refresh').addEventListener('click', async () => { try { await refresh(); status('记录已刷新', 'ok'); } catch (error) { status(error.message, 'error'); } });
+  byId('funds-studio-form').addEventListener('submit',event=>{
+    event.preventDefault();
+    studioQuery=Object.fromEntries(['wallet','scope','from','to'].map(key=>[key,byId('funds-studio-'+key).value.trim()]));
+    studioView='members'; studioPage=1; studioMember='';
+    byId('funds-studio-results').hidden=true;
+    status('');
+    void loadStudio();
+  });
+  for (const view of Object.keys(studioViews)) byId('funds-studio-'+view).addEventListener('click',()=>void loadStudio(view));
+  byId('funds-studio-previous').addEventListener('click',()=>void loadStudio(studioView,studioPage-1,studioMember));
+  byId('funds-studio-next').addEventListener('click',()=>void loadStudio(studioView,studioPage+1,studioMember));
   byId('funds-withdrawal-filter').addEventListener('change', () => loadWithdrawals().catch(error => status(error.message, 'error')));
   byId('funds-asset-form').addEventListener('submit',event => {
     const payload = { wallet:byId('funds-asset-wallet').value.trim(), asset:byId('funds-asset-symbol').value, action:byId('funds-asset-action').value, amount:byId('funds-asset-amount').value.trim(), reason:byId('funds-asset-reason').value.trim() };
     submitOperation(event,'asset',payload,`确认给钱包 ${payload.wallet} ${payload.action === 'debit' ? '扣除' : '赠送'} ${payload.amount} ${payload.asset === 'A' ? 'SVX' : payload.asset}？`);
   });
   byId('funds-miner-form').addEventListener('submit',event => {
-    const payload = { wallet:byId('funds-miner-wallet').value.trim(), amount:byId('funds-miner-amount').value.trim(), reason:byId('funds-miner-reason').value.trim() };
-    submitOperation(event,'miner',payload,`确认给钱包 ${payload.wallet} 充值 ${payload.amount} SVX 能量，每日释放1%？`);
+    event.preventDefault();
+    try {
+      const q=energyQuote(), payload={wallet:byId('funds-miner-wallet').value.trim(),amount:q.amount,quantity:q.quantity,planId:q.planId,reason:byId('funds-miner-reason').value.trim()};
+      void submitOperation(event,'miner',payload,`确认给钱包 ${payload.wallet} 赠送能量池？\n${q.text}\n直接创建释放中的能量池，不扣用户余额。`);
+    } catch(error){status(error.message,'error');}
   });
+  for (const id of ['funds-miner-amount','funds-miner-quantity']) byId(id).addEventListener('input',updateEnergyPreview);
+  byId('funds-miner-plan').addEventListener('change',updateEnergyPreview);
   byId('funds-pool-type').addEventListener('change', selectPoolType);
   for (const id of ['funds-pool-coins', 'funds-pool-quantity']) byId(id).addEventListener('input', updatePoolPreview);
   byId('funds-pool-form').addEventListener('submit', event => {

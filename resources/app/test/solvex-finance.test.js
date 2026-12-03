@@ -107,7 +107,7 @@ try {
   send:(res,status,payload)=>Object.assign(res,{status,payload})});
  for(const route of ['/api/a-token/plans','/api/a-token/shareholder','/api/a-token/upgrade/overview']) {
   const res={};await appApi.handle({method:'GET',url:route,headers:{}},res,route);assert.equal(res.status,200,JSON.stringify(res.payload));assert.doesNotThrow(()=>JSON.stringify(res.payload));
-  if(route.endsWith('/plans'))assert.deepEqual(res.payload.staking.map(p=>p.planId),['energy']);
+  if(route.endsWith('/plans'))assert.deepEqual(res.payload.staking.map(p=>p.planId),['energy30']);
  }
  for(let i=100;i<200;i++) {const w=user(i);wallet.ensureUser(w);at.creditUsdt(w,U(500));shareholders.join({wallet:w,refId:'cap'+i});}
  const extra=user(200);wallet.ensureUser(extra);at.creditUsdt(extra,U(500));

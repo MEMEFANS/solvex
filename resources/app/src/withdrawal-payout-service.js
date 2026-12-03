@@ -1,5 +1,7 @@
+import { env } from 'node:process';
 import {
   Interface,
+  FallbackProvider,
   JsonRpcProvider,
   Wallet,
   formatUnits,
@@ -8,6 +10,7 @@ import {
   keccak256,
   parseUnits,
 } from 'ethers';
+
 
 const LEDGER_DECIMALS = 6;
 const PAYOUT_STATES = new Set(['pending_auto', 'processing', 'signed', 'broadcast']);
@@ -32,6 +35,14 @@ function errorMessage(error) {
   return String(error?.shortMessage || error?.reason || error?.message || error || '自动出款失败');
 }
 
+function receiptStatus(receipt) {
+  const value = receipt?.status;
+  if (value == null || value === '' || typeof value === 'boolean' || ![0,1].includes(Number(value))) {
+    throw new Error('链上回执状态无效，保留原交易等待核对');
+  }
+  return Number(value);
+}
+
 export function createWithdrawalPayoutService({
   walletService,
   networks = [],
@@ -42,6 +53,7 @@ export function createWithdrawalPayoutService({
   pollIntervalMs = 15_000,
   bridgeService = null,
   swap = {},
+  requireSwap = false,
 } = {}) {
   const {
     enabled:swapEnabled = false,
@@ -81,12 +93,27 @@ export function createWithdrawalPayoutService({
   if (requested && swapEnabled && !swapReady) {
     throw new Error('已开启闪兑提现，但 USDC 合约或 PancakeSwap V3 路由/报价合约地址配置无效');
   }
+  if (requireSwap && !swapReady) throw new Error('必须使用 USDC 闪兑提现，请先开启并正确配置 PancakeSwap V3');
   const swapSlippagePct = Math.min(2, Math.max(0.1, Number(swapSlippageBps) / 100));
 
   const contexts = new Map((Array.isArray(networks) ? networks : []).map(item => {
     const id = String(item.id || '').toLowerCase();
     if (!id || !item.chainId || !isAddress(String(item.tokenContract || ''))) return null;
-    const provider = item.provider || new JsonRpcProvider(String(item.rpcUrl || ''), Number(item.chainId), { staticNetwork:true });
+    // Automatic withdrawals must not depend on one public RPC. Keep the configured
+    // endpoint first, then race/fail over to independent BSC endpoints. A signed
+    // payout is always rebroadcast as the same raw transaction, so failover cannot
+    // create a second payment or consume a second nonce.
+    const fallbackUrls = id === 'bsc' && String(item.rpcUrl || '').trim()
+      ? String(env.BSC_PAYOUT_RPC_FALLBACKS || 'https://bsc-dataseed.binance.org,https://bsc-dataseed1.defibit.io,https://bsc-dataseed1.ninicoin.io')
+        .split(',').map(value => value.trim()).filter(Boolean)
+      : [];
+    const rpcUrls = [String(item.rpcUrl || ''), ...fallbackUrls].filter((value, index, all) => value && all.indexOf(value) === index);
+    const rpcProviders = rpcUrls.map(url => new JsonRpcProvider(url, Number(item.chainId), { staticNetwork:true, batchMaxCount:1, polling:true }));
+    const provider = rpcProviders.length > 1
+        ? new FallbackProvider(rpcProviders.map((rpcProvider, index) => ({
+          provider:rpcProvider, priority:index + 1, weight:1, stallTimeout:index === 0 ? 500 : 1_000,
+        })), Number(item.chainId), { quorum:1 })
+        : item.provider || rpcProviders[0];
     return [id, {
       id,
       chainId:Number(item.chainId),
@@ -94,13 +121,15 @@ export function createWithdrawalPayoutService({
       tokenContract:getAddress(String(item.tokenContract)),
       tokenDecimals:Number(item.tokenDecimals ?? LEDGER_DECIMALS),
       provider,
+      rpcCount:rpcProviders.length || 1,
       signer:item.signer || baseWallet?.connect(provider) || null,
     }];
   }).filter(Boolean));
   const configured = Boolean(baseWallet && configuredAddress && contexts.size);
+  const emergencyPaused = () => env.PLATFORM_PAYOUT_EMERGENCY_PAUSE === '1';
   const settingEnabled = () => typeof isEnabled === 'function' ? Boolean(isEnabled()) : requested;
-  const isActive = () => configured && settingEnabled();
-  const canProcessRecord = record => configured
+  const isActive = () => configured && !emergencyPaused() && settingEnabled();
+  const canProcessRecord = record => configured && !emergencyPaused()
     && (settingEnabled() || ['signed', 'broadcast'].includes(record?.status));
   const networkQueues = new Map();
   const inFlight = new Set();
@@ -115,10 +144,13 @@ export function createWithdrawalPayoutService({
       enabled:isActive(),
       requested:settingEnabled(),
       configured,
+      emergencyPaused:emergencyPaused(),
       signerAddress:baseWallet?.address || '',
       networks:[...contexts.keys()],
+      rpcFailover:Object.fromEntries([...contexts].map(([id, context]) => [id, context.rpcCount])),
       swap:{
         enabled:swapReady,
+        required:Boolean(requireSwap),
         provider:swapEnabled ? 'pancake-v3' : 'direct',
         usdcContract:swapUsdc,
         router:swapRouter,
@@ -194,15 +226,32 @@ export function createWithdrawalPayoutService({
   async function checkReceipt(record, context) {
     const receipt = await context.provider.getTransactionReceipt(record.txHash);
     if (!receipt) return false;
-    if (Number(receipt.status) !== 1) {
+    if (receiptStatus(receipt) === 0) {
       // 链上 revert（多为池子瞬时价格波动），抛出带标记的错误，由 process 统一决定自动重试或退款
-      throw Object.assign(new Error('链上出款交易执行失败'), { chainFailed:true });
+      throw Object.assign(new Error('链上出款交易执行失败'), { chainFailed:true, failedTxHash:record.txHash });
     }
     const currentBlock = await context.provider.getBlockNumber();
     const confirmations = Math.max(0, currentBlock - Number(receipt.blockNumber) + 1);
     if (confirmations < context.confirmations) return false;
     walletService.recordPaidPayout(record.id, confirmations);
     return true;
+  }
+
+  async function waitForApprovalReceipt(context, hash) {
+    // Public BSC nodes may reject the full-block replacement scans used by
+    // TransactionResponse.wait(). Confirm this exact hash with basic RPC calls.
+    const deadline = Date.now() + 120_000;
+    while (Date.now() < deadline) {
+      if (emergencyPaused()) throw new Error('自动出款已暂停');
+      const receipt = await context.provider.getTransactionReceipt(hash);
+      if (receipt) {
+        if (receiptStatus(receipt) === 0) throw new Error('代币授权交易失败');
+        const height = await context.provider.getBlockNumber();
+        if (height - Number(receipt.blockNumber) + 1 >= context.confirmations) return receipt;
+      }
+      await new Promise(resolve => setTimeout(resolve, 2_000));
+    }
+    throw new Error('代币授权确认超时，稍后核对授权额度');
   }
 
   async function sendApproval(context, spender, amount) {
@@ -215,9 +264,7 @@ export function createWithdrawalPayoutService({
       const transaction = await context.signer.populateTransaction({ to:context.tokenContract, data });
       const raw = await context.signer.signTransaction(transaction);
       const response = await context.provider.broadcastTransaction(raw);
-      const receipt = typeof response?.wait === 'function'
-        ? await response.wait(context.confirmations)
-        : await context.provider.waitForTransaction(response?.hash || keccak256(raw), context.confirmations);
+      const receipt = await waitForApprovalReceipt(context, response?.hash || keccak256(raw));
       if (!receipt || Number(receipt.status) !== 1) throw new Error('跨链授权交易失败');
     };
     if (BigInt(current) > 0n) await approve(0n);
@@ -235,9 +282,7 @@ export function createWithdrawalPayoutService({
       const transaction = await context.signer.populateTransaction({ to: tokenAddress, data });
       const raw = await context.signer.signTransaction(transaction);
       const response = await context.provider.broadcastTransaction(raw);
-      const receipt = typeof response?.wait === 'function'
-        ? await response.wait(context.confirmations)
-        : await context.provider.waitForTransaction(response?.hash || keccak256(raw), context.confirmations);
+      const receipt = await waitForApprovalReceipt(context, response?.hash || keccak256(raw));
       if (!receipt || Number(receipt.status) !== 1) throw new Error('代币授权交易失败');
     };
     if (BigInt(current) > 0n) await approve(0n);
@@ -247,7 +292,7 @@ export function createWithdrawalPayoutService({
   async function checkBridgeReceipt(record, sourceContext, targetContext) {
     const sourceReceipt = await sourceContext.provider.getTransactionReceipt(record.txHash);
     if (!sourceReceipt) return false;
-    if (Number(sourceReceipt.status) !== 1) {
+    if (receiptStatus(sourceReceipt) === 0) {
       walletService.recordFailedPayout(record.id, '跨链提现源交易执行失败', { chainFailed:true });
       return true;
     }
@@ -294,6 +339,7 @@ export function createWithdrawalPayoutService({
   async function process(id) {
     if (!configured || inFlight.has(id)) return;
     inFlight.add(id);
+    let phase = 'load';
     try {
       let record = walletService.payoutRecord(id);
       if (!record || !canProcessRecord(record)) return;
@@ -304,6 +350,7 @@ export function createWithdrawalPayoutService({
       const targetContext = contexts.get(String(record.network || '').toLowerCase());
       if (!targetContext) throw new Error(`自动出款不支持网络 ${record.network || '-'}`);
       const crossChain = Boolean(bridgeService?.enabled && record.network !== bridgeService.settlementNetwork);
+      if (requireSwap && crossChain) throw new Error('闪兑提现配置不支持跨链出款');
       const context = crossChain ? contexts.get(bridgeService.settlementNetwork) : targetContext;
       if (!context) throw new Error('自动出款缺少平台结算网络');
 
@@ -319,6 +366,7 @@ export function createWithdrawalPayoutService({
 
         // === USDC→USDT 闪兑提现（平台钱包持 USDC，经 PancakeSwap V3 纯链上兑换，USDT 直打用户）===
         if (swapReady && !crossChain) {
+          phase = 'swap-quote';
           const targetUsdt = sourceAmount;
           // 1. 多费率池链上询价，选 USDC 花费最少的池
           const { amountIn:usdcNeeded, fee } = await quoteV3(context, targetUsdt);
@@ -326,12 +374,15 @@ export function createWithdrawalPayoutService({
           const swapBps = BigInt(Math.round(swapSlippagePct * 100));
           const usdcMax = usdcNeeded * (10000n + swapBps) / 10000n + 1n;
           // 3. 检查出款钱包 USDC 余额（二次确认读取，防 RPC 脏数据误判）
+          phase = 'usdc-balance';
           const usdcBalance = await readConfirmedBalance(context, swapUsdc);
           if (usdcBalance < usdcMax) throw new Error('平台出款钱包 USDC 余额不足');
           // 4. 授权 V3 Router 动用本次 USDC（额度不超过滑点上限）
+          phase = 'usdc-approval';
           await sendTokenApproval(context, swapUsdc, swapRouter, usdcMax);
           // 5. 兑换交易：recipient=用户地址，USDT 由 V3 池直接打给用户
           const swapTx = buildV3Swap(context, fee, targetUsdt, usdcMax, getAddress(record.address));
+          phase = 'swap-prepare';
           transaction = await context.signer.populateTransaction({
             to:swapTx.to, data:swapTx.data, value:swapTx.value,
           });
@@ -356,7 +407,8 @@ export function createWithdrawalPayoutService({
           const data = tokenInterface.encodeFunctionData('transfer', [record.address, amount]);
           transaction = await context.signer.populateTransaction({ to:context.tokenContract, data });
         }
-        if (walletService.adminGetWithdrawalFreeze?.(record.wallet)?.frozen) return;
+        if (!isActive() || walletService.adminGetWithdrawalFreeze?.(record.wallet)?.frozen) return;
+        phase = 'payment-sign';
         const rawTransaction = await context.signer.signTransaction(transaction);
         const txHash = keccak256(rawTransaction);
         record = walletService.recordSignedPayout(record.id, {
@@ -369,7 +421,8 @@ export function createWithdrawalPayoutService({
       }
 
       if (record.status === 'signed') {
-        if (walletService.adminGetWithdrawalFreeze?.(record.wallet)?.frozen) return;
+        phase = 'payment-broadcast';
+        if (emergencyPaused() || walletService.adminGetWithdrawalFreeze?.(record.wallet)?.frozen) return;
         try {
           const response = await context.provider.broadcastTransaction(record.rawTransaction);
           if (response?.hash && String(response.hash).toLowerCase() !== record.txHash.toLowerCase()) {
@@ -383,31 +436,43 @@ export function createWithdrawalPayoutService({
       }
 
       if (record.status === 'broadcast') {
+        phase = 'payment-confirm';
         const settled = crossChain
           ? await checkBridgeReceipt(record, context, targetContext)
           : await checkReceipt(record, context);
-        if (!settled && record.rawTransaction) {
+        if (!settled && record.rawTransaction && !emergencyPaused()) {
           const known = await context.provider.getTransaction(record.txHash).catch(() => null);
           if (!known) await context.provider.broadcastTransaction(record.rawTransaction);
         }
       }
     } catch (error) {
+      const payload = error?.info?.payload;
+      const rpcMethods = (Array.isArray(payload) ? payload : payload ? [payload] : [])
+        .map(item => item?.method).filter(Boolean).join(',');
+      console.error(`[自动出款诊断] id=${id} phase=${phase} code=${error?.code || ''} rpc=${rpcMethods} reason=${errorMessage(error)}`);
       try {
         const fresh = walletService.payoutRecord(id);
         const reason = errorMessage(error);
-        const chainFailed = error?.chainFailed === true;
+        const chainFailed = error?.chainFailed === true
+          && Boolean(fresh?.txHash) && error.failedTxHash === fresh.txHash;
         // 余额不足：挂起等待人工补币放行，不自动退款、不重试
         const insufficientFunds = /余额不足/.test(reason);
         // 其他配置/资金类问题重试无意义：私钥/配置错误、网络或资产不支持
         const nonRetryable = /未正确配置|不支持|私钥|不匹配/.test(reason);
         const attempts = Number(fresh?.attempts) || 1;
-        if (fresh && PAYOUT_STATES.has(fresh.status) && insufficientFunds) {
+        if (fresh?.txHash && !chainFailed) {
+          // A timeout or malformed RPC response does not prove a transfer failed.
+          // Keep the signed bytes and hash so every subsequent scan reconciles or
+          // rebroadcasts the SAME transaction, never a fresh payment/nonce.
+          walletService.recordFailedPayout(id, reason);
+          console.error(`[自动出款] 保留原交易等待链上核对 id=${id} txHash=${fresh.txHash} reason=${reason}`);
+        } else if (fresh && PAYOUT_STATES.has(fresh.status) && insufficientFunds) {
           retryHolds.delete(id);
           walletService.holdPayout(id, { reason });
           console.error(`[自动出款] 出款钱包余额不足，挂起等待人工补币放行 id=${id} reason=${reason}`);
         } else if (fresh && PAYOUT_STATES.has(fresh.status) && !nonRetryable && attempts < MAX_PAYOUT_ATTEMPTS) {
           const delay = RETRY_DELAYS_MS[Math.min(attempts - 1, RETRY_DELAYS_MS.length - 1)];
-          walletService.requeuePayout(id, { reason });
+          walletService.requeuePayout(id, { reason, chainFailed, failedTxHash:error?.failedTxHash });
           retryHolds.set(id, Date.now() + delay);
           console.error(`[自动出款] 瞬时失败，${Math.round(delay/1000)}秒后自动重试 attempt=${attempts}/${MAX_PAYOUT_ATTEMPTS} id=${id} reason=${reason}`);
           setTimeout(() => {
@@ -420,7 +485,9 @@ export function createWithdrawalPayoutService({
         }
       } catch (inner) {
         console.error('[自动出款] 重试决策异常', inner);
-        try { walletService.recordFailedPayout(id, errorMessage(error), { chainFailed:Boolean(error?.chainFailed) }); } catch { /* give up safely */ }
+        // An error handling failure must never discard payment evidence or refund
+        // a transfer whose on-chain outcome is unknown.
+        try { walletService.recordFailedPayout(id, errorMessage(error)); } catch { /* preserve state for reconciliation */ }
       }
     } finally {
       inFlight.delete(id);

@@ -1,11 +1,9 @@
 import { createCommunityGroupService } from './community-group-service.js';
-import { createRegistrationIpService } from './registration-ip-service.js';
 // Solvex 平台服务器
 // 钱包 / 平台现货与合约 / Solvex 合约跟单 / SVX生态 / 运营后台
 import http from 'node:http';
 import crypto from 'node:crypto';
 import { traceRequest } from './request-diagnostics.js';
-import { SOLVEX_RULES } from '../shared/solvex-rules.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import { formatUnits } from 'ethers';
@@ -15,6 +13,7 @@ import { setupProxies } from './proxy.js';
 import { createAiService } from './ai/service.js';
 import { createTradeLedger } from './ledger.js';
 import { createWalletService } from './wallet-service.js';
+import { createLeverageCreditService } from './leverage-credit-service.js';
 import { createDeviceService } from './device-service.js';
 import { PLATFORM_SYMBOLS, createPlatformService, setPlatformSymbols } from './platform-service.js';
 import { createMarketCatalog, toBinanceMarketSymbol } from './market-catalog.js';
@@ -22,7 +21,6 @@ import { createAdminAuth } from './admin-auth.js';
 import { createFundsAdminApi } from './funds-admin-api.js';
 import { OPERATOR_ADMIN_CSP, FUNDS_ADMIN_CSP, adminPageKind, isLegacyFundsPath } from './admin-security.js';
 import { createAgentAuth, hashPassword } from './agent-auth.js';
-import { createAgentService } from './agent-service.js';
 import { createWithdrawalPayoutService } from './withdrawal-payout-service.js';
 import { createBridgeService } from './bridge-service.js';
 import { createPlatformApi } from './platform-api.js';
@@ -32,34 +30,14 @@ import { createReferralApi } from './referral-api.js';
 import { createReferralService } from './referral-service.js';
 import { createATokenService, A_TOKEN_DECIMALS } from './a-token-service.js';
 import { installSolvexWithdrawalFees } from './solvex-withdrawal-fees.js';
-import { createATokenLpJobService } from './a-token-lp-job-service.js';
-import { createATokenPoolService } from './a-token-pool-service.js';
 import { createATokenTeamService } from './a-token-team-service.js';
-import { createATokenUpgradeService } from './a-token-upgrade-service.js';
-import { createATokenStakingService } from './a-token-staking-service.js';
-import { createATokenTransferService } from './a-token-transfer-service.js';
-import { createATokenKlineService } from './a-token-kline-service.js';
-import { createATokenOrderService } from './a-token-order-service.js';
-import { createATokenShareholderService } from './a-token-shareholder-service.js';
-import { createATokenMatchPoolService } from './a-token-match-pool-service.js';
-import { createATokenTurboService } from './a-token-turbo-service.js';
-import { createATokenZoneTradeService } from './a-token-zone-trade-service.js';
 import { createATokenPendingService } from './a-token-pending-service.js';
-import { createATokenNodeService } from './a-token-node-service.js';
-import { createATokenBlindBoxService } from './a-token-blindbox-service.js';
-import { createATokenBlindBoxChainVerifier } from './a-token-blindbox-chain.js';
-import { createATokenApi } from './a-token-api.js';
-import { createMallApi } from './mall-api.js';
 import { createATokenAdminApi } from './a-token-admin-api.js';
 import { createSupportService } from './support-service.js';
 import { createSupportApi } from './support-api.js';
 import { createCommunityService } from './community-service.js';
 import { createCommunityAdminService } from './community-admin-service.js';
-import { createCommunityRedPacketService } from './community-redpacket-service.js';
 import { createCommunityApi } from './community-api.js';
-import { createATokenWithdrawalService } from './a-token-withdrawal-service.js';
-import { createATokenClaimService } from './a-token-claim-service.js';
-import { createAirdropPointsService } from './airdrop-points-service.js';
 import { fetchFuturesCandles, fetchFuturesOrderBook, fetchFuturesPrices, fetchFuturesTickers, fetchFuturesTrades, fetchPublicCandles, fetchPublicOrderBook, fetchPublicPrices, fetchPublicTickers, fetchPublicTrades, marketFetch, subscribeFuturesPrices, subscribeFuturesTradePrices, subscribePublicPrices } from './market-data/public.js';
 
 // ── 启动配置 ─────────────────────────────────────────────────────────────────
@@ -103,13 +81,14 @@ const bridgeService = createBridgeService({
 const walletService = createWalletService({ ...cfg.wallet, dataRoot: DATA_ROOT, bridgeService, withdrawalPrivateKey: cfg.wallet.withdrawalPrivateKey,
   // 充值自动扫链对账专用 RPC（需支持 eth_getLogs；主 RPC 一般不支持）
   depositReconcileRpcUrl: process.env.DEPOSIT_RECONCILE_RPC_URL || 'https://bsc-mainnet.nodereal.io/v1/64a9df0874fb4a93b9d0a3849de012d3' });
-// 设备限制：同一设备最多绑定 N 个钱包（DEVICE_MAX_WALLETS，默认 3）
+// 设备服务：仅保留后台设备管理（列表/解绑/白名单）；登录不再做设备数量限制
 const deviceService = createDeviceService({
   database: walletService.database,
   maxWalletsPerDevice: cfg.wallet.maxWalletsPerDevice,
 });
-walletService.setDeviceGuard(deviceService);
-walletService.setRegistrationGuard(createRegistrationIpService({database:walletService.database}));
+// 体验额度账户（存入代币得 10 倍 USDT 交易额度，只能提盈利）：额度独立记账，并参与提现锁定
+const leverageCreditService = createLeverageCreditService({ database: walletService.database, walletService });
+walletService.setLeverageCreditProvider?.((wallet) => leverageCreditService.summary(wallet));
 const referralService = createReferralService({ database:walletService.database, walletService });
 const withdrawalPayoutService = createWithdrawalPayoutService({
   walletService,
@@ -120,6 +99,7 @@ const withdrawalPayoutService = createWithdrawalPayoutService({
   isEnabled:() => walletService.withdrawalAutomationSettings().enabled,
   bridgeService,
   swap:cfg.wallet.swap,
+  requireSwap:cfg.wallet.requireSwapWithdrawal,
 });
 const initialWithdrawalAutomation = walletService.withdrawalAutomationSettings();
 if (initialWithdrawalAutomation.enabled && !withdrawalPayoutService.status().configured) {
@@ -171,20 +151,21 @@ const adminAuth = createAdminAuth({
   password:process.env.PLATFORM_ADMIN_PASSWORD || (useLocalAdminDefaults ? 'WG-Admin-2026' : ''),
 });
 const agentAuth = createAgentAuth({ database: walletService.database });
-const agentService = createAgentService({ walletService, referralService, database: walletService.database });
 setPlatformSymbols(marketCatalog.symbols());
 const platformService = createPlatformService({ dataRoot: DATA_ROOT, walletService });
 platformService.setReferralService(referralService);
 platformService.consolidateStrategyBalances();
+// 体验额度强平需要读取/平掉永续持仓，平台服务创建后注入
+leverageCreditService.setPlatformService(platformService);
 
 // ── 工具函数 ──────────────────────────────────────────────────────────────────
 // 站内页面名（与 frontend/src/lib/runtime.ts 的 pageNames 保持一致）：/xxx 直连时 302 到 /#/xxx
 const SPA_HASH_ROUTES = new Set([
-  'earn', 'mall', 'trade', 'a-token-trade', 'leaderboard', 'referrals', 'account',
-  'support', 'community-chat', 'portfolio', 'vaults', 'staking', 'ledger', 'ai', 'ai-managed',
+  'trade', 'a-token-trade', 'leaderboard', 'referrals', 'account',
+  'support', 'community-chat', 'portfolio', 'ledger', 'ai', 'ai-managed',
 ]);
-// 对外分享短链：/box → 盲盒页（直达 #/earn/blindbox 页签）
-const SPA_PATH_ALIASES = { box: '/#/earn/blindbox' };
+// 已下线玩法分享短链；保留空表以维持下方别名转发逻辑。
+const SPA_PATH_ALIASES = {};
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -398,24 +379,15 @@ const platformApi = createPlatformApi({
   getSession: walletSession,
 });
 const referralApi = createReferralApi({ service:referralService, send, readBody, getSession:walletSession });
-// ── SVX生态服务（需在 AI 跟单服务前创建：跟单开启要销毁 1000 枚 SVX）──
+// ── 平台资产账本（SVX 交易/转账/提现已下线，仅保留后台与团队统计所需账本）──
 const aTokenService = createATokenService({ database: walletService.database, walletService });
-// 平台阶段：提现手续费计入流动性准备金，北京时间 08:00 归集。
-// 不向 SVX 执行器提供私钥，环境变量也不能开启链上广播。
-const aTokenLpJobService = createATokenLpJobService({
-  database: walletService.database,
-  config: { ...cfg.wallet.autoLp, enabled: false, settleHourUtc8: SOLVEX_RULES.settlement.hour },
-  privateKey: '',
-  isWithdrawalPaid: id => walletService.payoutRecord(id)?.status === 'paid',
-});
-installSolvexWithdrawalFees({walletService,aTokenService,database:walletService.database,lpJobService:aTokenLpJobService});
-aTokenLpJobService.start();
+// USDT 提现统一收取 2% 手续费，放款成功后计入后台做市储备
+installSolvexWithdrawalFees({walletService,aTokenService});
 const aiManagedService = createAiManagedService({
   platformService,
   walletService,
   fetchCandles: fetchPublicCandles,
   referralService,
-  aTokenService,
 });
 const aiManagedApi = createAiManagedApi({
   service:aiManagedService,
@@ -427,15 +399,20 @@ const aiManagedApi = createAiManagedApi({
 // 跟单提现额度（2026-10-25）：USDT 提现占用跟单本金 30 天线性解锁的额度，驳回返还
 walletService.setWithdrawalQuotaHook?.(aiManagedService.withdrawQuota);
 
-// ── SVX赚取生态服务 ───────────────────────────────────────────────────────────
-const bscNetworkCfg = (cfg.wallet.networks || []).find(n => n.id === 'bsc') || {};
-// 注入 SVX现价：资产管理页把 OPEN 卖单锁定的 A 折算进总资产
-platformService.setATokenPriceProvider(() => { try { return BigInt(aTokenService.getPriceUsdtUnits()); } catch { return 0n; } });
-const aTokenPoolService = createATokenPoolService({
-  aTokenService,
-  // 市价卖报价按钱包直推阶梯费率（惰性求值：aTokenOrderService 在下方创建）
-  sellFeeProfile: (wallet) => aTokenOrderService.sellFeeProfile(wallet),
-});
+// ── 玩法功能停用开关（2026-12-01 转型纯现货交易所）─────────────────────────────
+// GAMEPLAY_ENABLED=false 时：产出/结算/发放等定时任务全部空转，玩法接口统一返回 410。
+// 服务实例与数据表保留，便于回滚；确认稳定后再进入「删除文件 / 归档表」阶段。
+const GAMEPLAY_ENABLED = false;
+// 体验额度强平任务独立开关（默认开启）：LEVERAGE_ENABLED=false 时定时器空转
+const LEVERAGE_ENABLED = String(process.env.LEVERAGE_ENABLED ?? 'true').toLowerCase() !== 'false';
+// 已下线玩法接口（用户端）：能量池/节点/待领取/匹配池/涡轮/盲盒/甲乙区/股东/升级舱/链上提取/
+// 代理/商城/红包/空投。保留：行情、下单、撮合、充值提现、转账、团队邀请、群聊、AI 托管、客服。
+const RETIRED_PATHS = /^\/api\/(?:a-token\/(?:stakes?|nodes?(?:\/.*)?|pending(?:\/.*)?|match-pool(?:\/.*)?|turbo(?:\/.*)?|blindbox(?:\/.*)?|shareholder(?:-pool)?(?:\/.*)?|upgrade(?:\/.*)?|claims?)|agent\/.*|mall\/.*|community\/redpacket.*|airdrop\/.*)$/;
+// 整套 SVX 下线（2026-12-01）：行情/K线/下单/撮合/转账/提现/收益等接口统一 410。
+// 保留 /api/a-token/team/summary 与 /api/a-token/team/profile（团队邀请照常可用）。
+const RETIRED_SVX = /^\/api\/a-token\/(?:quote|orders(?:\/.*)?|pool|orderbook|open-orders|kline|plans|profile|stakes?|nodes?(?:\/.*)?|pending(?:\/.*)?|my-transfers|transfer(?:-quote)?|fund-records|revenue|withdrawals?|withdraw\/quote|zone(?:\/.*)?|token-info|rules)$/;
+
+// ── 平台资产账本与团队统计（SVX 交易/转账/提现/估值已下线）─────────────────────
 // 轮换收款地址集合（含 A_TOKEN_ROTATION_ADDRESSES 的 '2:0x..' 套餐前缀）：
 // 打到这些地址的激活属后台写入的虚拟数据，不计入上级看到的「激活矿机数」台数
 const aTokenRotationAddresses = [...new Set([
@@ -457,178 +434,6 @@ const aTokenTeamService = createATokenTeamService({
   rotationAddresses: aTokenRotationAddresses, rotationHideViewers: aTokenRotationHideViewers,
   reportingExclusions: proReportingExclusions,
 });
-// 升级舱不产收益；生效本金计入上级团队业绩，赎回立即冲销并在 30 天后返还。
-const aTokenUpgradeService = createATokenUpgradeService({
-  database: walletService.database, walletService, aTokenService, teamService: aTokenTeamService,
-});
-const upgradeReconciliation = aTokenUpgradeService.reconcileActivePerformance();
-if (upgradeReconciliation.recorded) console.log('[升级舱] 已补齐团队业绩事件', upgradeReconciliation.recorded);
-const aTokenStakingService = createATokenStakingService({ aTokenService, database: walletService.database, teamService: aTokenTeamService, pendingService: aTokenPendingService });
-const aTokenTransferService = createATokenTransferService({ aTokenService, database: walletService.database, referralService, teamService: aTokenTeamService, walletService });
-// 矿机激活功能已于 2026-11-12 彻底下线（历史激活记录保留在库中，不再补偿或产出）。
-// 股东池（2026-11-12）：卖出手续费 5% 改扣 SVX，50% 销毁 + 50% 进股东池，每 500 USDT 等值一池
-// P3：注入团队业绩（S3 判定）与统一待领取账本（分红以 SVX 挂 pending），满池即分红
-const aTokenShareholderService = createATokenShareholderService({
-  database: walletService.database, walletService, aTokenService,
-  teamService: aTokenTeamService, pendingService: aTokenPendingService,
-});
-// 满池分红兜底：每 5 分钟扫描仍为 closed 的池（如当时无 S3 达标股东，后续达标后补发）
-const aTokenShareholderTimer = setInterval(() => {
-  try {
-    const r = aTokenShareholderService.distributeClosedPools(50);
-    if (r.settled || r.failed) console.log('[股东池] 分红扫描：结算', r.settled, '池，失败', r.failed);
-  } catch (e) { console.error('[股东池] 分红扫描失败', e?.message || e); }
-}, 5 * 60_000);
-aTokenShareholderTimer.unref?.();
-try { aTokenShareholderService.distributeClosedPools(50); } catch (e) { console.error('[股东池] 启动分红扫描失败', e?.message || e); }
-const aTokenOrderService = createATokenOrderService({
-      aTokenService,
-      database: walletService.database, teamService: aTokenTeamService,
-      referralService,
-      shareholderService: aTokenShareholderService,
-      // 撮合同价档内：买单始终小额优先（金额小者先成交）；卖单默认按挂单时间先来先成交，
-      // 每 W 次撮合尝试中有 C 次走小额轮（卖单也按金额小者优先）= 默认 10 次里 3 次
-      matchSmallFirstWindow: Number(process.env.A_TOKEN_MATCH_SMALL_FIRST_WINDOW || 10),
-      matchSmallFirstCount: Number(process.env.A_TOKEN_MATCH_SMALL_FIRST_COUNT || 3),
-    });
-const aTokenKlineService = createATokenKlineService({
-  database: walletService.database, aTokenService, orderService: aTokenOrderService,
-});
-try { aTokenKlineService.ensureSeeded(); } catch (e) { console.error('[SVX K线] 初始化种子失败', e?.message || e); }
-// SVX 匹配池（2026-10-31）：蓄能额度（质押产出）+ 驱动额度（USDT 购买）1:1 进池，到期出 2× 流通额度
-const aTokenMatchPoolService = createATokenMatchPoolService({
-  aTokenService, database: walletService.database, shareholderService: aTokenShareholderService,
-});
-// SVX 涡轮（2026-11-09 P2）：乙区币进涡轮 → 满 24h 释放等额流通额度，滚动叠加、30 天到期作废
-const aTokenTurboService = createATokenTurboService({
-  aTokenService, database: walletService.database,
-});
-// 一键买 / 一键卖（2026-11-09 P2）：取消挂买挂卖，甲区/乙区两个买入口 + 额度闸门卖出
-const aTokenZoneTradeService = createATokenZoneTradeService({
-  aTokenService, database: walletService.database, shareholderService: aTokenShareholderService,
-});
-// 涡轮到点释放 / 到期作废：每 5 分钟兜底扫描一次（用户访问总览时也会懒结算）
-const aTokenTurboTimer = setInterval(() => {
-  try { aTokenTurboService.releaseDue(); } catch (e) { console.error('[涡轮] 释放扫描失败', e?.message || e); }
-  try { aTokenTurboService.expireDue(); } catch (e) { console.error('[涡轮] 作废扫描失败', e?.message || e); }
-}, 5 * 60_000);
-aTokenTurboTimer.unref?.();
-// 升级仓到期返还：每 5 分钟兜底扫描一次（redeeming 且 return_at <= now → 返还本金）
-const aTokenUpgradeReturnTimer = setInterval(() => {
-  try {
-    const r = aTokenUpgradeService.processDueReturns();
-    if (r.processed) console.log('[升级仓] 已返还', r.processed, '笔，合计', r.returnedA, 'SVX');
-  } catch (e) { console.error('[升级仓] 返还扫描失败', e?.message || e); }
-}, 5 * 60_000);
-aTokenUpgradeReturnTimer.unref?.();
-try { aTokenUpgradeService.processDueReturns(); } catch (e) { console.error('[升级仓] 启动返还扫描失败', e?.message || e); }
-// 统一待领取账本（2026-11-09 P0）：所有新产出先挂 pending，用户手动领取，滚动 24 小时未领作废
-// （实例在质押服务之前创建，见上方 aTokenPendingService）
-// 算力节点（2026-11-09 P1）：只从甲区扣币建仓，到期一条待领取（本金 + 收益）
-const aTokenNodeService = createATokenNodeService({
-  aTokenService, database: walletService.database, pendingService: aTokenPendingService, teamService: aTokenTeamService,
-});
-// 盲盒（2026-11-09 P4）：1 USDT 进 LP、按钱包地址限 1 份、随机 100–500 币、
-// 30 天每日领取（每日额度固定为总币数/30，滚动 24h 未领作废）；产出进乙区，不计团队业绩与推广收益。
-const blindBoxChainVerifier = createATokenBlindBoxChainVerifier({
-  rpcUrl: cfg.wallet.autoLp.rpcUrl,
-  contractAddress: cfg.wallet.autoLp.contractAddress,
-  usdtAddress: cfg.wallet.autoLp.usdtContract,
-  chainId: cfg.wallet.autoLp.chainId,
-  confirmations: cfg.wallet.autoLp.confirmations,
-});
-const aTokenBlindBoxService = createATokenBlindBoxService({
-  aTokenService, database: walletService.database, pendingService: aTokenPendingService,
-  chainPayment: blindBoxChainVerifier,
-});
-// 盲盒每日额度发放：每 5 分钟扫描一次进行中的盲盒，只补发「当天」窗口（错过日期作废）
-const aTokenBlindBoxTimer = setInterval(() => {
-  try {
-    const r = aTokenBlindBoxService.processDue();
-    if (r.issued || r.completed) console.log('[盲盒] 发放', r.issued, '份，结束', r.completed, '份');
-  } catch (e) { console.error('[盲盒] 发放扫描失败', e?.message || e); }
-}, 5 * 60_000);
-aTokenBlindBoxTimer.unref?.();
-try { aTokenBlindBoxService.processDue(); } catch (e) { console.error('[盲盒] 启动发放扫描失败', e?.message || e); }
-// 行情只读取已记录数据；空库不补造历史曲线。
-// 平台阶段只保留 SVX 历史提现查询/撤销，合约及私钥始终为空。
-const aTokenWithdrawalService = createATokenWithdrawalService({
-  aTokenService,
-  walletService,
-  database: walletService.database,
-  contractAddress: '',
-  hotWalletAddress: '',
-  hotPrivateKey: '',
-  rpcUrl: process.env.BSC_RPC_URL || 'https://bsc-dataseed.binance.org',
-  pollIntervalMs: Number(process.env.A_TOKEN_WITHDRAWAL_POLL_MS || 15_000),
-  // 链上出款进程在当前阶段不启动。
-  autoApproveThresholdA: Number.MAX_SAFE_INTEGER,
-});
-// 保留历史记录查询与撤销；平台阶段不启动 SVX 链上出款轮询。
-// SVX 链上提取签名服务（SolvexPool harvest 模式，用户付 Gas）
-// 依赖：SVX_POOL_CONTRACT_ADDRESS（已部署的 SolvexPool 合约地址）
-//       SVX_POOL_SIGNER_PRIVATE_KEY（平台签名私钥，对应合约里的 platformSigner）
-// 平台阶段不读取任何 SVX 合约/签名私钥配置。
-const aTokenClaimService = createATokenClaimService({
-  aTokenService,
-  walletService,
-  rpcUrl: cfg.wallet.networks.find(network => network.chainId === Number(process.env.BSC_CHAIN_ID || 56))?.rpcUrl,
-  confirmations: Number(process.env.BSC_CONFIRMATIONS || 15),
-  database: walletService.database,
-  contractAddress: '',
-  signerPrivateKey: '',
-  chainId: Number(process.env.BSC_CHAIN_ID || 56),
-});
-// 仅统计待核对记录；旧合约授权不按本地时间过期，禁止超时退款。
-try {
-  const swept = aTokenClaimService.sweepStaleClaims();
-  if (swept.refunded > 0) console.log(`[SVX提取] 启动时回滚 ${swept.refunded} 条过期 claim`);
-} catch (e) { console.error('[SVX提取] 启动回滚失败', e?.message || e); }
-// 每小时检查待核对记录，不退回仍可能在链上领取的资金。
-setInterval(() => {
-  try { aTokenClaimService.sweepStaleClaims(); } catch (e) { /* silent */ }
-}, 60 * 60_000).unref?.();
-// 空投积分（参考 Hyperliquid Points：有效成交量计分 + 对敲剔除 + 周快照）
-const airdropPointsService = createAirdropPointsService({ database: walletService.database });
-platformService.setPointsService(airdropPointsService);
-aiManagedService.setPointsService?.(airdropPointsService);
-// Hyperliquid 式周结算：启动补算历史周 + 每 10 分钟轮询跨周结算
-try { airdropPointsService.settleDue(); } catch (e) { console.warn('[空投积分] 启动结算失败:', e?.message || e); }
-const airdropSettleTimer = setInterval(() => { try { airdropPointsService.settleDue(); } catch {} }, 10 * 60_000);
-airdropSettleTimer.unref?.();
-const aTokenApi = createATokenApi({
-      aTokenService, poolService: aTokenPoolService,
-      stakingService: aTokenStakingService, transferService: aTokenTransferService,
-      klineService: aTokenKlineService, orderService: aTokenOrderService, withdrawalService: aTokenWithdrawalService,
-      claimService: aTokenClaimService,
-      walletService, teamService: aTokenTeamService, matchPoolService: aTokenMatchPoolService,
-      nodeService: aTokenNodeService, pendingService: aTokenPendingService, shareholderService: aTokenShareholderService,
-      turboService: aTokenTurboService, zoneTradeService: aTokenZoneTradeService,
-      upgradeService: aTokenUpgradeService,
-      blindBoxService: aTokenBlindBoxService,
-      verifyBlindboxPayment: blindBoxChainVerifier.verify,
-      tokenInfo: {
-        configured: /^0x[a-fA-F0-9]{40}$/.test(String(cfg.wallet.autoLp.svxContract || '')),
-        address: cfg.wallet.autoLp.svxContract || '',
-        symbol: 'SVX',
-        name: 'Solvex',
-        decimals: 18,
-        chainId: Number(cfg.wallet.autoLp.chainId) || 56,
-        chainName: 'BNB Smart Chain',
-        explorerUrl: 'https://bscscan.com',
-        feeBps: 500,
-        burnShareBps: 5000,
-      },
-      send, readBody, getSession: walletSession, withAccountLock: platformApi.withAccountLock,
-    });
-// Solvex 商城（商户上架 + SVX 支付 + 收货地址 / 物流发货记录）
-const mallApi = createMallApi({
-  aTokenService, database: walletService.database, walletService,
-  send, readBody, getSession: walletSession, withAccountLock: platformApi.withAccountLock,
-});
-// 商城超时自动确认收货：启动 1 分钟后先跑一轮，之后每 10 分钟扫描（发货满 15 天自动结算给商户）
-setTimeout(() => { try { mallApi.autoConfirmStaleOrders(); } catch (e) { console.error('[SVX商城] 自动确认任务异常:', e?.message || e); } }, 60 * 1000);
-setInterval(() => { try { mallApi.autoConfirmStaleOrders(); } catch (e) { console.error('[SVX商城] 自动确认任务异常:', e?.message || e); } }, 10 * 60 * 1000);
 // 充值自动扫链对账（2026-11-02）：启动 20s 后首跑，之后每 60s 扫一次新增区块；
 // 把「链上已到、站内无记录」的 USDT 充值自动补录并入账（只认已注册用户钱包发起）。
 const depositReconcileTick = () => {
@@ -641,11 +446,8 @@ depositReconcileStartTimer.unref?.();
 const depositReconcileTimer = setInterval(depositReconcileTick, 60 * 1000);
 depositReconcileTimer.unref?.();
 const aTokenAdminApi = createATokenAdminApi({
-  aTokenService, poolService: aTokenPoolService,
-  stakingService: aTokenStakingService,
-  klineService: aTokenKlineService, orderService: aTokenOrderService, walletService,
-  aTokenTeamService, blindBoxService: aTokenBlindBoxService,
-  aTokenLpJobService,
+  aTokenService, walletService,
+  aTokenTeamService,
   send, readBody,
 });
 // 在线客服：用户端 + 后台回复
@@ -658,64 +460,41 @@ const supportApi = createSupportApi({ service: supportService, send, readBody, g
 // 群聊：读接口匿名可看历史，写接口走钱包会话 + 同源校验
 const communityService = createCommunityService({ database: walletService.database });
 const communityAdminService = createCommunityAdminService({ database: walletService.database });
-const communityRedPacketService = createCommunityRedPacketService({
-  database: walletService.database,
-  walletService,
-  ensureMember: address => communityService.ensureMember(address),
-});
-communityRedPacketService.startSweeper();
 const communityGroupService = createCommunityGroupService({database:walletService.database,walletService,teamService:aTokenTeamService,adminService:communityAdminService});
+// 群聊视频只保留 24 小时；清理正文仍保留消息记录和“已清理”提示，避免聊天列表膨胀。
+const communityVideoCleanupTimer = setInterval(() => {
+  try {
+    const cleared = walletService.database.clearExpiredCommunityVideos();
+    if (cleared > 0) console.log('[群聊视频] 已自动清理', cleared, '条超过24小时的视频');
+  } catch (error) { console.error('[群聊视频] 自动清理失败', error?.message || error); }
+}, 10 * 60 * 1000);
+communityVideoCleanupTimer.unref?.();
 const communityApi = createCommunityApi({
   groupService:communityGroupService,
   service: communityService,
   adminService: communityAdminService,
-  redPacketService: communityRedPacketService,
   send, readBody, getSession: walletSession, isSameOrigin,
 });
-const fundsAdminApi = createFundsAdminApi({ walletService, stakingService:aTokenStakingService, nodeService:aTokenNodeService, payoutService:withdrawalPayoutService, send, readBody, isSameOrigin, allowRequest, getToken:() => String(process.env.WALLET_ADMIN_TOKEN || '') });
-// ── 60s 定时：质押日结 + 每日固定销毁跨日结算 ──
+const fundsAdminApi = createFundsAdminApi({ walletService, payoutService:withdrawalPayoutService, send, readBody, isSameOrigin, allowRequest, getToken:() => String(process.env.WALLET_ADMIN_TOKEN || '') });
+// ── 60s 定时：待领取收益过期作废 ──
 // 2026-10-29：团伙深链曾使团队全量快照递归爆栈、O(N²) 自旋卡死（23:23 与 00:11 两次全站无响应）。
 // 已修复：teamHeldOf 改迭代式 + 全链路剔除封禁账号（见 a-token-team-service.js），团队任务恢复启用。
 // 2026-11-09 P1：A10 分红池与平级奖已停止新增（新等级/分红模型在 P3 重建）。
 // 矿机功能已彻底下线（2026-11-12）；质押只保留能量档。
 const TEAM_JOBS_ENABLED = false;
-const aTokenBurnTimer = setInterval(() => {
-  try { aTokenService.settleDailyBurn(); } catch (e) { console.error('[SVX每日销毁]', e?.message || e); }
-}, 60_000);
-const aTokenStakeTimer = setInterval(() => {
-  try { aTokenStakingService.processAll(); } catch (e) { console.error('[SVX质押]', e?.message || e); }
-}, 60_000);
 // 60s 定时：待领取收益过期作废（滚动 24 小时窗口；条件更新，重复扫描不会重复计数）
 const aTokenPendingTimer = setInterval(() => {
+  if (!GAMEPLAY_ENABLED) return;
   try {
     const result = aTokenPendingService.sweepExpired();
     if (result.expired > 0) console.log('[待领取] 已作废过期收益', result.expired, '条');
   } catch (e) { console.error('[待领取] 作废任务异常', e?.message || e); }
 }, 60_000);
 aTokenPendingTimer.unref?.();
-// 60s 定时：矿池日息按北京时间08:00结算，本金到期单独挂账且不作废
-const aTokenNodeTimer = setInterval(() => {
-  try {
-    const result = aTokenNodeService.processAll();
-    if (result.settled > 0) console.log('[矿池] 结算巡检', result.settled, '笔');
-  } catch (e) { console.error('[算力节点] 结算任务异常', e?.message || e); }
-}, 60_000);
-aTokenNodeTimer.unref?.();
-// 60s 定时：匹配池到期条目释放（total → 流通额度；用户拉取总览时也会懒释放本人条目）
-const aTokenMatchPoolTimer = setInterval(() => {
-  try { aTokenMatchPoolService.releaseDue(); } catch (e) { console.error('[匹配池]', e?.message || e); }
-}, 60_000);
-aTokenMatchPoolTimer.unref?.();
-// 20s 定时：与桌面 AXIX 一致，按后台模式推进 SVX K线和指导价。
-const aTokenKlineTimer = setInterval(() => {
-  try { aTokenKlineService.tickLiveBar(); } catch (e) { console.error('[SVX K线] tick失败', e?.message || e); }
-}, 20_000);
-aTokenKlineTimer.unref?.();
-aTokenBurnTimer.unref?.();
-aTokenStakeTimer.unref?.();
 
 // 5 分钟定时：团队等级快照（P3 等级/级差依赖快照；O(n) 建树记忆化，前端团队页只读快照）
 const aTokenTeamSnapshotTimer = setInterval(() => {
+  if (!GAMEPLAY_ENABLED) return;
   try {
     const r = aTokenTeamService.snapshotAll();
     if (!r.skipped) console.log('[团队快照] 已更新', r.count, '个用户等级');
@@ -726,11 +505,10 @@ const aTokenTeamSnapshotTimer = setInterval(() => {
 // 避免窗口内每分钟重复扫描 6000+ 台矿机/全量聚合造成的叠加负载（2026-10-12 0 点卡死优化）
 let _dailySettleDoneDay = '';
 const aTokenA10SettleTimer = setInterval(() => {
+  if (!GAMEPLAY_ENABLED) return;
   const now = new Date(Date.now() + 8 * 3600_000);
   const bjDay = now.toISOString().slice(0, 10);
   if (now.getUTCHours() === 0 && now.getUTCMinutes() < 5 && _dailySettleDoneDay !== bjDay) {
-    // 先处理前一天最后一批矿机/质押产出，再结算，保证基数完整
-    try { aTokenStakingService.processAll(); } catch (e) { console.error('[SVX质押]', e?.message || e); }
     try {
       const r = TEAM_JOBS_ENABLED ? aTokenTeamService.settleParityRewards() : null;
       if (r?.settled) console.log('[平级奖日结] daySlot', r.daySlot, r.count, '条，合计', r.totalA, 'SVX');
@@ -746,7 +524,7 @@ const aTokenA10SettleTimer = setInterval(() => {
 aTokenTeamSnapshotTimer.unref?.();
 aTokenA10SettleTimer.unref?.();
 // 启动时先跑一次快照（P3 等级/级差依赖快照，不再受旧团队任务开关影响）
-try { aTokenTeamService.snapshotAll(); } catch (e) { console.error('[团队快照] 启动失败', e?.message || e); }
+if (GAMEPLAY_ENABLED) { try { aTokenTeamService.snapshotAll(); } catch (e) { console.error('[团队快照] 启动失败', e?.message || e); } }
 // 启动时补跑平级奖日结：幂等，前一天已结算则快速跳过；重启/宕机错过 0 点窗口时自动补发
 if (TEAM_JOBS_ENABLED) {
   try {
@@ -810,8 +588,38 @@ const platformRiskFallbackTimer = setInterval(async () => {
 }, 10000);
 platformRiskFallbackTimer.unref?.();
 
-// 商城页需要被站内标签页以同源 iframe 嵌入，其余页面维持禁止嵌入
-const EMBED_PAGE_PATHS = new Set(['/mall.html']);
+// 体验额度强平：每 60 秒扫描生效中的额度账户，余额 ≤ 额度/10 时强制平仓并清零。
+// 独立开关 LEVERAGE_ENABLED；整轮 try/catch，异常只告警，绝不让定时器拖垮进程。
+let leverageLiquidationBusy = false;
+const leverageLiquidationTimer = setInterval(async () => {
+  if (!LEVERAGE_ENABLED || leverageLiquidationBusy) return;
+  leverageLiquidationBusy = true;
+  try {
+    const symbols = marketCatalog.symbols('perp');
+    const markPrices = {};
+    try {
+      const prices = await fetchFuturesPrices(symbols, { timeoutMs: 10000 });
+      for (const symbol of symbols) {
+        const price = Number(prices.get(`${symbol}USDT`) || prices.get(symbol) || 0);
+        // 平台合约价格精度固定 6 位，避免 8 位小价币触发 parseUnits 失败
+        const normalized = price > 0 ? Number(price.toFixed(6)) : 0;
+        if (normalized > 0) markPrices[symbol] = normalized;
+      }
+    } catch (error) {
+      console.warn('[体验额度] 行情获取失败，使用持仓开仓价强平：', error?.message || error);
+    }
+    const liquidated = leverageCreditService.scanLiquidation({ markPrices });
+    if (liquidated.length) console.log('[体验额度] 本轮强平', liquidated.length, '个账户');
+  } catch (error) {
+    console.warn('[体验额度] 强平任务异常：', error?.message || error);
+  } finally {
+    leverageLiquidationBusy = false;
+  }
+}, 60_000);
+leverageLiquidationTimer.unref?.();
+
+// 当前无页面需要被站内 iframe 嵌入，全部维持禁止嵌入
+const EMBED_PAGE_PATHS = new Set([]);
 
 // ── HTTP 服务器 ───────────────────────────────────────────────────────────────
 export const server = http.createServer(async (request, res) => {
@@ -820,6 +628,10 @@ export const server = http.createServer(async (request, res) => {
   const p = url.pathname;
 
   try {
+    // 已下线玩法：统一 410，阻止前端/脚本继续提交（含旧缓存页面）
+    if (RETIRED_PATHS.test(p)) return send(res, 410, { ok:false, error:'该功能已下线', code:'FEATURE_RETIRED' });
+    // 整套 SVX 下线：交易/行情/下单/转账/提现/收益接口统一 410（团队接口不受影响）
+    if (RETIRED_SVX.test(p)) return send(res, 410, { ok:false, error:'SVX 已下线', code:'SVX_OFFLINE' });
     if (p === '/' && url.searchParams.get('admin') === '1') {
       res.writeHead(302, { Location:'/', 'Cache-Control':'no-store' });
       return res.end();
@@ -901,13 +713,6 @@ export const server = http.createServer(async (request, res) => {
       return send(res, 200, { ok:true });
     }
     if (p.startsWith('/api/agent/')) {
-      const session = agentSession(request);
-      if (!session) return send(res, 401, { error:'代理登录已失效，请重新登录', code:'AGENT_AUTH_REQUIRED' });
-      if (p === '/api/agent/dashboard' && request.method === 'GET') return send(res, 200, agentService.dashboard(session.walletAddress));
-      if (p === '/api/agent/users' && request.method === 'GET') return send(res, 200, { users: agentService.users(session.walletAddress) });
-      if (p === '/api/agent/deposits' && request.method === 'GET') return send(res, 200, { rows: agentService.deposits(session.walletAddress, url.searchParams.get('status') || '') });
-      if (p === '/api/agent/withdrawals' && request.method === 'GET') return send(res, 200, { rows: agentService.withdrawals(session.walletAddress, url.searchParams.get('status') || '') });
-      if (p === '/api/agent/rewards' && request.method === 'GET') return send(res, 200, agentService.referralRewards(session.walletAddress));
       return send(res, 404, { error:'代理接口不存在' });
     }
     if (p.startsWith('/api/admin/')) {
@@ -916,15 +721,46 @@ export const server = http.createServer(async (request, res) => {
       if (isLegacyFundsPath(p)) return send(res, 403, { error:'此操作已移至独立资金后台，请单独验证资金权限', code:'FUNDS_ADMIN_REQUIRED' });
       if (await supportApi.handleAdmin(request, res, p)) return;
       if (await communityApi.handleAdmin(request, res, p, { operatorSession })) return;
-      if (await mallApi.handleAdmin(request, res, p)) return;
       if (await aTokenAdminApi.handle(request, res, p, { operatorSession, url, allowRequest })) return;
+      // ── 体验额度账户（后台手动发放 / 调整权益 / 关闭）──────────────────────
+      if (p === '/api/admin/leverage-credit' && request.method === 'GET') {
+        return send(res, 200, {
+          items: leverageCreditService.list({
+            status: url.searchParams.get('status') || '',
+            limit: url.searchParams.get('limit') || 200,
+          }),
+        });
+      }
+      if (p === '/api/admin/leverage-credit/grant' && request.method === 'POST') {
+        try {
+          const body = await readBody(request, 16_000);
+          return send(res, 200, { ok: true, account: leverageCreditService.grant(body) });
+        } catch (error) {
+          return send(res, Number(error?.statusCode) || 400, { error: error?.message || String(error) });
+        }
+      }
+      if (p === '/api/admin/leverage-credit/adjust' && request.method === 'POST') {
+        try {
+          const body = await readBody(request, 16_000);
+          return send(res, 200, { ok: true, account: leverageCreditService.adjustEquity(body) });
+        } catch (error) {
+          return send(res, Number(error?.statusCode) || 400, { error: error?.message || String(error) });
+        }
+      }
+      if (p === '/api/admin/leverage-credit/close' && request.method === 'POST') {
+        try {
+          const body = await readBody(request, 16_000);
+          return send(res, 200, { ok: true, account: leverageCreditService.close(body) });
+        } catch (error) {
+          return send(res, Number(error?.statusCode) || 400, { error: error?.message || String(error) });
+        }
+      }
       // 手动触发平级奖 + A10 池日结（幂等；服务重启错过 0 点窗口时补发用）
       if (p === '/api/admin/a-token/settle-daily' && request.method === 'POST') {
         if (!allowRequest(request, res, 'a-token-admin', 10, 60_000)) return;
         try {
-          try { aTokenStakingService.processAll(); } catch (e) { console.error('[SVX质押]', e?.message || e); }
-          // 2026-11-09 P1：平级奖与 A10 池已停用，手动日结只保留存量矿机/质押补算
-          console.log('[手动日结] 能量已补算，旧矿机/质押、平级奖与 A10 池已停用');
+          // 2026-11-09 P1：平级奖与 A10 池已停用；玩法日结已随玩法模块删除
+          console.log('[手动日结] 玩法日结已停用');
           return send(res, 200, { ok: true, parity: null, a10: null, disabled: true });
         } catch (error) { return send(res, 400, { error: error?.message || String(error) }); }
       }
@@ -1031,11 +867,10 @@ export const server = http.createServer(async (request, res) => {
           }
           const act002 = 0, act005 = 0, actPending = 0, actRejected = 0;
           const teamAct002 = 0, teamAct005 = 0;
-          // 交易记录（SVX 买卖）—— 使用 orderService 返回格式化可读字段
-          const orders = aTokenOrderService.myOrders({ wallet, limit: 100 });
+          // SVX 交易/互转已下线：后台仅回显历史记录（只读原始行）
+          const orders = db.listATokenOrdersByWallet ? db.listATokenOrdersByWallet(wallet, 100) : [];
           const trades = db.listATokenTradesByWallet ? db.listATokenTradesByWallet(wallet, 100) : [];
-          // 互转记录 —— 使用 transferService 返回格式化可读字段
-          const transfers = aTokenTransferService.myTransfers(wallet, 100);
+          const transfers = db.listATokenTransfers ? db.listATokenTransfers(wallet, 100) : [];
           // 团队展示数据视图（真实值 + 后台手动设置叠加后的生效值，仅前端展示）
           const tEff = teamStatsView.effective;
           return send(res, 200, {
@@ -1322,23 +1157,20 @@ export const server = http.createServer(async (request, res) => {
     if (await platformApi.handle(request, res, p)) return;
       if (await aiManagedApi.handle(request, res, p)) return;
       if (await referralApi.handle(request, res, p)) return;
-    if (await aTokenApi.handle(request, res, p)) return;
-    if (await mallApi.handle(request, res, p)) return;
+    // SVX 已下线，仅保留团队邀请相关接口
+    if (p === '/api/a-token/team/summary' && request.method === 'GET') {
+      const session = walletSession(request);
+      if (!session) return send(res, 401, { error:'请连接钱包', code:'SESSION_REQUIRED' });
+      return send(res, 200, aTokenTeamService.summary(session.address));
+    }
+    if (p === '/api/a-token/team/profile' && request.method === 'GET') {
+      const session = walletSession(request);
+      if (!session) return send(res, 401, { error:'请连接钱包', code:'SESSION_REQUIRED' });
+      try { return send(res, 200, aTokenTeamService.profile(session.address) || { level:0, levelLabel:'未达标' }); }
+      catch (e) { return send(res, 200, { level:0, levelLabel:'未达标', error:e?.message || String(e) }); }
+    }
     if (await supportApi.handle(request, res, p)) return;
     if (await communityApi.handle(request, res, p)) return;
-    // 空投积分（独立账本，登录钱包可见）
-    if (p === '/api/airdrop/points' && request.method === 'GET') {
-      const session = walletSession(request);
-      if (!session) return send(res, 401, { error: '请连接钱包' });
-      try { return send(res, 200, airdropPointsService.summary(session.address)); }
-      catch (e) { return send(res, 500, { error: e?.message || String(e) }); }
-    }
-    if (p === '/api/airdrop/flows' && request.method === 'GET') {
-      const session = walletSession(request);
-      if (!session) return send(res, 401, { error: '请连接钱包' });
-      try { return send(res, 200, { flows: airdropPointsService.listFlows(session.address, 50) }); }
-      catch (e) { return send(res, 500, { error: e?.message || String(e) }); }
-    }
     if (p === '/api/market/tokens' && request.method === 'GET') {
       const product = url.searchParams.get('product');
       return send(res, 200, { tokens:marketCatalog.list({ product:product === 'spot' || product === 'perp' ? product : '' }) });
@@ -1502,6 +1334,16 @@ export const server = http.createServer(async (request, res) => {
     // ── 多链钱包 / 个人中心 API ─────────────────────────────────────────
     if (p === '/api/wallet/config' && request.method === 'GET') {
       return send(res, 200, walletService.publicConfig());
+    }
+    // 当前登录用户的体验额度摘要（额度、权益、盈亏、可提盈利）
+    if (p === '/api/wallet/leverage-credit' && request.method === 'GET') {
+      const session = walletSession(request);
+      if (!session) return send(res, 401, { error: '请先连接并验证钱包' });
+      try {
+        return send(res, 200, leverageCreditService.summary(session.address));
+      } catch (e) {
+        return send(res, 400, { error: e?.message || String(e) });
+      }
     }
     // 充值页钱包链上 USDT 余额（服务端代查：浏览器直连公共 RPC 在部分网络环境不可达，2026-10-24）。
     // 链上余额本身是公开数据，无需登录即可查询。
@@ -1863,11 +1705,11 @@ export async function shutdownServer() {
   if (shutdownStarted) return;
   shutdownStarted = true;
   clearInterval(platformRiskFallbackTimer);
+  clearInterval(leverageLiquidationTimer);
   platformSpotFeed.unsubscribe();
   platformRiskFeed.unsubscribe();
   aiManagedService.stop();
   withdrawalPayoutService.stop();
-  aTokenLpJobService.stop();
   aiService.stop?.();
   if (!server.listening) return;
   await new Promise((resolve) => {

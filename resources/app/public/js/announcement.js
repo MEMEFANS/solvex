@@ -16,7 +16,7 @@
   function currentLang() {
     const fromI18n = window.I18n && window.I18n.current;
     if (fromI18n) return fromI18n;
-    try { return localStorage.getItem('trade-lang') || 'zh'; } catch { return 'zh'; }
+    try { return localStorage.getItem('trade-lang-v2') || 'en'; } catch { return 'en'; }
   }
   function isZh() {
     const lang = currentLang();

@@ -3,14 +3,18 @@ async function loadWalletConfig() {
   // 资产页已迁到 React 时，这些充值/提现节点可能不存在，按存在才渲染处理。
   const options = (walletConfig.networks || [])
     .map(network => `<option value="${escapeHtml(network.id)}">${escapeHtml(network.name)}</option>`).join('');
+  // 默认选中当前公网充值网络（BSC），回退到第一个公开网络
+  const preferred = (walletConfig.networks || []).find(network => network.id === walletConfig.depositNetwork)
+    || (walletConfig.networks || [])[0];
   for (const id of ['deposit-network', 'withdraw-network']) {
     const node = $(id);
-    if (node) node.innerHTML = options;
+    if (!node) continue;
+    node.innerHTML = options;
+    if (preferred) node.value = preferred.id;
   }
-  if ((walletConfig.networks || []).some(network => network.id === 'bsc')) {
-    const node = $('deposit-network');
-    if (node) node.value = 'bsc';
-  }
+  // legacy 提现表单：收款地址固定为当前连接钱包
+  const legacyWithdrawAddr = $('withdraw-address');
+  if (legacyWithdrawAddr) legacyWithdrawAddr.value = connectedWalletAddress || '';
   if ($('deposit-submit')) $('deposit-submit').disabled = !walletConfig.depositEnabled;
   if ($('withdraw-submit')) $('withdraw-submit').disabled = !walletConfig.withdrawalEnabled;
   if (!walletConfig.depositEnabled) setAccountStatus('deposit-status', '充值功能暂未开放', 'error');
@@ -40,7 +44,7 @@ function userFacingReason(reason) {
 
 // 提现规则文案：后台开启整十提现后，明确提示金额必须为 10 的整数倍
 function withdrawRuleText() {
-  const fee = walletConfig?.withdrawalFeeBps ? '另收2%手续费，全额进入LP池' : '无手续费';
+  const fee = walletConfig?.withdrawalFeeBps ? '另收2%手续费（到账100 U，合计扣102 U）' : '无手续费';
   return walletConfig?.usdtMultipleOfTen
     ? '单笔最小 1 USDT，且金额必须为 10 的整数倍（10/20/30…）· '+fee
     : '单笔最小 1 USDT · '+fee;
@@ -56,7 +60,7 @@ function updateWithdrawRuleHints() {
 
 // 整十提现前端预校验（与后端 requestWithdrawal 同口径，6 位小数精度取整避免浮点误差）
 function assertMultipleOfTen(amountNum) {
-  if (walletConfig?.usdtMultipleOfTen && Math.round(Number(amountNum) * 1e6) % (10 * 1e6) !== 0) {
+  if (walletConfig?.usdtMultipleOfTen && usdtWithdrawalQuote(amountNum).amount % 10000000n !== 0n) {
     throw new Error('当前已开启整十提现，USDT 提现金额必须为 10 的整数倍');
   }
 }
@@ -71,10 +75,79 @@ function usdtWithdrawalQuote(raw) {
   return {amount,fee,total:amount + fee,feeText:display(fee),totalText:display(amount + fee)};
 }
 
-function assertWithdrawalBalance(raw) {
+function withdrawalUnitsText(units) {
+  return `${units / 1000000n}.${String(units % 1000000n).padStart(6, '0')}`.replace(/\.?0+$/, '');
+}
+
+// 体验额度锁定：生效中的额度账户 credit_limit 不可提现，只能提自有资金与盈利
+function leverageLockedUnits(profile) {
+  const credit = profile?.leverageCredit;
+  if (!credit?.hasAccount || String(credit.status || '') !== 'active') return 0n;
+  try { return usdtWithdrawalQuote(credit.creditLimit || '0').amount; } catch { return 0n; }
+}
+
+// 可提现 USDT = 真实余额 − 体验额度（不足按 0）
+function withdrawableUnits(profile) {
+  const real = usdtWithdrawalQuote(profile?.balances?.USDT || '0').amount;
+  const locked = leverageLockedUnits(profile);
+  return real > locked ? real - locked : 0n;
+}
+
+function maxUsdtWithdrawal(profile) {
+  const balance = withdrawableUnits(profile);
+  // Backend floors the fee to six decimals. This is the largest amount whose
+  // amount + floor(amount * bps / 10000) fits the available balance.
+  const bps = BigInt(walletConfig?.withdrawalFeeBps || 0);
+  let max = (10000n * (balance + 1n) - 1n) / (10000n + bps);
+  if (walletConfig?.usdtMultipleOfTen) max = max / 10000000n * 10000000n;
+  return max >= 1000000n ? max : 0n;
+}
+
+function assertWithdrawalBalance(raw, profile) {
   const quote = usdtWithdrawalQuote(raw);
-  const balance = usdtWithdrawalQuote(walletProfile?.balances?.USDT || '0').amount;
-  if (quote.total > balance) throw new Error('可用 USDT 余额不足，需包含2%手续费');
+  const balance = withdrawableUnits(profile);
+  if (quote.total > balance) throw new Error(`余额不足：到账 ${raw} U 需合计扣 ${withdrawalUnitsText(quote.total)} U，当前最多可提 ${withdrawalUnitsText(maxUsdtWithdrawal(profile))} U`);
+}
+
+function withdrawalWalletGuard() {
+  const address = String(connectedWalletAddress || '').toLowerCase();
+  const revision = window.getWalletStateRevision?.();
+  return () => {
+    if (!address || address !== String(connectedWalletAddress || '').toLowerCase()
+      || revision !== window.getWalletStateRevision?.()) {
+      throw new Error('钱包已切换，请重新打开提现');
+    }
+    return address;
+  };
+}
+
+async function refreshWithdrawalProfile() {
+  const guard = withdrawalWalletGuard();
+  let profile, platform;
+  try {
+    // 提现额度以平台账户的 availableMargin 为准。wallet/profile 还包含
+    // 链上充值历史与其它资产，不能作为提现可用 U 的唯一来源。
+    [profile, platform] = await Promise.all([
+      walletApi('/api/wallet/profile', { cache:'no-store', timeoutMs:10000 }),
+      walletApi('/api/platform/profile?symbol=BTC', { cache:'no-store', timeoutMs:15000 }),
+    ]);
+  } catch {
+    throw new Error('平台可用余额读取失败，请重试');
+  }
+  const address = guard();
+  if (!profile?.authenticated || profile.address?.toLowerCase() !== address) {
+    throw new Error('登录状态已变化，请重新连接并验证钱包');
+  }
+  const platformBalance = platform?.account?.availableMargin;
+  if (platformBalance == null || !/^\d+(?:\.\d{1,6})?$/.test(String(platformBalance))) {
+    throw new Error('平台可用余额读取失败，请重试');
+  }
+  // 后端提现扣的是同一平台 USDT 账本；以平台 profile 的 availableMargin
+  // 覆盖展示 profile，避免页面显示钱包/链上余额造成误判。
+  profile.balances = { ...(profile.balances || {}), USDT:String(platformBalance) };
+  usdtWithdrawalQuote(profile.balances.USDT);
+  renderWalletProfile(profile);
+  return profile;
 }
 
 function renderWalletFunds(profile) {
@@ -93,13 +166,25 @@ function renderWalletFunds(profile) {
     const progress = record.status === 'confirmed' ? '完成' : `${record.confirmations || 0}/${record.confirmationsRequired || 0}`;
     return `<tr><td>${new Date(record.createdAt).toLocaleString('zh-CN', {hour12:false})}</td><td>${escapeHtml(record.networkName || record.network)}</td><td>${escapeHtml(record.asset)}</td><td>${record.amount == null ? '检测中' : escapeHtml(displayAccountAmount(record.amount))}</td><td>${escapeHtml(progress)}</td><td><span class="status-chip ${escapeHtml(record.status)}" title="${escapeHtml(record.reason || '')}">${escapeHtml(walletStatusLabel(record.status))}</span></td><td>${hash ? `<a href="${escapeHtml(record.explorerUrl || '#')}" target="_blank" rel="noopener" style="color:#1c5cad">${escapeHtml(shortWallet(hash))}</a>` : '-'}</td></tr>`;
   }).join('') || '<tr><td colspan="7" class="account-empty">暂无充值记录</td></tr>';
-  if ($('withdraw-history')) $('withdraw-history').innerHTML = (profile.withdrawals || []).map(record => {
+  if ($('withdraw-history')) $('withdraw-history').innerHTML = uniqueWithdrawals(profile.withdrawals).map(record => {
     const hash = escapeHtml(record.txHash || '');
     const wReason = userFacingReason(record.reason);
-    return `<tr><td>${new Date(record.createdAt).toLocaleString('zh-CN', {hour12:false})}</td><td>${escapeHtml(record.networkName || record.network || '-')}</td><td>${escapeHtml(record.asset)}</td><td>${escapeHtml(displayAccountAmount(record.amount))}</td><td><span class="status-chip ${escapeHtml(record.status)}"${wReason ? ` title="${escapeHtml(wReason)}"` : ''}>${escapeHtml(walletStatusLabel(record.status))}</span></td><td>${hash ? `<a href="${escapeHtml(record.explorerUrl || '#')}" target="_blank" rel="noopener" style="color:#1c5cad">${escapeHtml(shortWallet(hash))}</a>` : '-'}</td></tr>`;
+    const refunded = record.status === 'refunded' || record.status === 'rejected';
+    return `<tr><td>${new Date(record.createdAt).toLocaleString('zh-CN', {hour12:false})}</td><td>${escapeHtml(record.networkName || record.network || '-')}</td><td>${escapeHtml(record.asset)}</td><td class="${refunded ? 'up' : 'down'}">${refunded ? '+' : '−'}${escapeHtml(displayAccountAmount(record.amount))}</td><td><span class="status-chip ${escapeHtml(record.status)}"${wReason ? ` title="${escapeHtml(wReason)}"` : ''}>${refunded ? '已退回（未出款）' : escapeHtml(walletStatusLabel(record.status))}</span></td><td>${hash ? `<a href="${escapeHtml(record.explorerUrl || '#')}" target="_blank" rel="noopener" style="color:#1c5cad">${escapeHtml(shortWallet(hash))}</a>` : refunded ? '未转出' : '-'}</td></tr>`;
   }).join('') || '<tr><td colspan="6" class="account-empty">暂无提现记录</td></tr>';
   window.ExchangeAssets?.renderWallet(profile);
   refreshDepositWalletBalance();
+}
+
+function uniqueWithdrawals(rows) {
+  const seen = new Set();
+  return (Array.isArray(rows) ? rows : []).filter(row => {
+    if (!row?.id) return true;
+    const key = String(row.id);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 function selectedDepositNetwork() {
@@ -140,7 +225,11 @@ async function refreshDepositWalletBalance() {
 }
 
 // 钱包连接/登录态恢复完成后自动补刷新充值页余额（覆盖用户先开面板、钱包后恢复就绪的时序）
-window.addEventListener('walletstatechange', () => { refreshDepositWalletBalance().catch(() => {}); });
+window.addEventListener('walletstatechange', () => {
+  const legacyWithdrawAddr = $('withdraw-address');
+  if (legacyWithdrawAddr) legacyWithdrawAddr.value = connectedWalletAddress || '';
+  refreshDepositWalletBalance().catch(() => {});
+});
 
 async function ensureDepositNetwork(provider, network) {
   const current = await provider.request({ method:'eth_chainId' });
@@ -176,6 +265,7 @@ async function requestUsdtDeposit(networkId, amountText, onStatus = () => {}) {
   if (!walletConfig?.depositEnabled) throw new Error('平台尚未配置充值地址');
   const network = (walletConfig.networks || []).find(item => item.id === networkId);
   if (!network) throw new Error('请选择充值网络');
+  if (!network.chainId) throw new Error('充值网络未正确配置');
   if (!connectedProvider) throw new Error('请先连接钱包');
   const address = connectedWalletAddress || window.currentWalletConnection?.address || '';
   if (!address) throw new Error('请先连接钱包');
@@ -242,6 +332,8 @@ window.solvexWalletBridge = Object.assign(window.solvexWalletBridge || {}, {
 
 async function submitWithdrawal() {
   const button = $('withdraw-submit');
+  if (button.dataset.withdrawing === '1') return;
+  button.dataset.withdrawing = '1';
   button.disabled = true;
   try {
     await ensurePlatformSession(button);
@@ -257,9 +349,17 @@ async function submitWithdrawal() {
     if (amountNum < 1) {
       throw new Error('最小提现金额为 1 USDT');
     }
-    assertMultipleOfTen(amountNum);
-    assertWithdrawalBalance(amountRaw);
-    const fingerprint = `${connectedWalletAddress}:${$('withdraw-network').value}:${amountRaw}`;
+    const guard = withdrawalWalletGuard();
+    await loadWalletConfig();
+    guard();
+    if (!walletConfig.withdrawalEnabled) throw new Error('提现功能暂未开放');
+    const networkId = $('withdraw-network')?.value || '';
+    const toAddress = String(connectedWalletAddress || '').trim();
+    const freshProfile = await refreshWithdrawalProfile();
+    assertMultipleOfTen(amountRaw);
+    assertWithdrawalBalance(amountRaw, freshProfile);
+    guard();
+    const fingerprint = `${connectedWalletAddress}:${networkId}:${toAddress}:${amountRaw}`;
     let pending = {};
     try { pending = JSON.parse(sessionStorage.getItem('wg_pending_withdrawal') || '{}'); } catch { /* reset below */ }
     const requestId = pending.fingerprint === fingerprint && pending.requestId
@@ -271,11 +371,12 @@ async function submitWithdrawal() {
     setAccountStatus('withdraw-status', '请在钱包中签名确认提现...', 'info');
     const timestamp = String(Date.now());
     const message = `Solvex 提现确认：${amountRaw} USDT${walletConfig?.withdrawalFeeBps ? '（另收2%手续费）' : ''}，编号 ${requestId}，时间：${timestamp}`;
-    const signature = await connectedProvider.request({ method:'personal_sign', params:[message, connectedWalletAddress] });
+    const signature = await window.solvexWalletBridge.signMessage(message);
+    guard();
     const result = await walletApi('/api/wallet/withdrawals', {
       method:'POST', headers:{ 'Idempotency-Key':requestId }, body:JSON.stringify({
         asset:'USDT',
-        network:$('withdraw-network').value,
+        network:networkId,
         amount:amountRaw,
         signature, timestamp,
       }),
@@ -290,13 +391,16 @@ async function submitWithdrawal() {
     // 后端业务校验信息均为中文（如“必须为 10 的整数倍”），直接透传；技术性英文错误用兜底文案
     setAccountStatus('withdraw-status', /[\u4e00-\u9fa5]/.test(raw) ? raw : '提现失败，请重试', 'error');
   }
-  finally { button.disabled = false; }
+  finally { delete button.dataset.withdrawing; button.disabled = !walletConfig?.withdrawalEnabled; }
 }
 
 
 // ============ USDT 链上提现 modal（与 SVX 提现风格统一）============
 // 复用 SVX 提现的 .awd-* CSS，视觉 1:1 对齐；收款地址强制为当前连接钱包，不可输入
 (function () {
+  let freshProfile = null;
+  let opening = 0;
+  let submitting = false;
   function $(id) { return document.getElementById(id); }
   function escapeHtml(s) { return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]); }
   function shortAddr(a) { a = String(a||''); return a.length > 12 ? `${a.slice(0,6)}…${a.slice(-4)}` : a; }
@@ -326,7 +430,9 @@ async function submitWithdrawal() {
             <div class="awd-field">
               <label>提现数量（USDT）</label>
               <input id="uswd-amount" type="number" step="0.000001" min="0" placeholder="最小 1 USDT">
-              <div class="awd-hint" id="uswd-rule-hint">单笔最小 1 USDT · 另收2%手续费进入LP</div>
+              <div class="awd-hint" id="uswd-rule-hint">单笔最小 1 USDT · 另收2%手续费</div>
+              <div class="awd-hint" id="uswd-leverage-hint" hidden>平台体验额度不可提现，仅可提取自有资金与盈利部分</div>
+              <div class="awd-hint">最多可提 <span id="uswd-max-amount">-</span> U <button id="uswd-max" type="button" class="awd-refresh" disabled>填入最大金额</button></div>
             </div>
             <div class="awd-field">
               <label>提现网络</label>
@@ -336,17 +442,17 @@ async function submitWithdrawal() {
             <div class="awd-field">
               <label>BSC 收款地址（当前连接钱包）</label>
               <div id="uswd-to-address" class="awd-readonly-addr" title="">未连接钱包</div>
-              <div class="awd-hint">为防止钓鱼与误转，链上提现只能提到当前连接的钱包地址，不可手动输入</div>
+              <div class="awd-hint">为防止钓鱼与误转，提现只能回到当前连接的钱包地址</div>
             </div>
             <div class="awd-quote" id="uswd-quote">
               <div class="awd-quote-row"><span>提现金额</span><b id="uswd-q-amount">-</b></div>
               <div class="awd-quote-row"><span>实际到账（链上）</span><b id="uswd-q-receive">-</b></div>
-              <div class="awd-quote-row"><span>手续费（进入LP）</span><b id="uswd-q-fee">-</b></div>
+              <div class="awd-quote-row"><span>另收手续费</span><b id="uswd-q-fee">-</b></div>
               <div class="awd-quote-row"><span>合计扣款</span><b id="uswd-q-total">-</b></div>
               <div class="awd-quote-row"><span>网络</span><b id="uswd-q-network">BSC</b></div>
-              <div class="awd-quote-row"><span>可用 USDT 余额</span><b id="uswd-q-balance">-</b></div>
+              <div class="awd-quote-row"><span>可提现余额</span><b id="uswd-q-balance">-</b></div>
               <div class="awd-quote-row"><span>预计到账时间</span><b>~36 秒</b></div>
-              <div class="awd-quote-row"><span>路径</span><b>BSC（USDT BEP-20）</b></div>
+              <div class="awd-quote-row"><span>路径</span><b id="uswd-q-path">BSC（USDT BEP-20）</b></div>
             </div>
             <button id="uswd-submit" class="awd-submit">确认提现</button>
           </div>
@@ -371,6 +477,12 @@ async function submitWithdrawal() {
     modal.querySelector('#uswd-amount').addEventListener('input', () => { setStatus(''); updateQuote(); });
     modal.querySelector('#uswd-network').addEventListener('change', updateQuote);
     modal.querySelector('#uswd-submit').addEventListener('click', submit);
+    modal.querySelector('#uswd-max').addEventListener('click', () => {
+      if (!freshProfile || submitting) return;
+      $('uswd-amount').value = withdrawalUnitsText(maxUsdtWithdrawal(freshProfile));
+      setStatus('');
+      updateQuote();
+    });
     modal.querySelector('#uswd-refresh').addEventListener('click', loadRecords);
     return modal;
   }
@@ -390,7 +502,8 @@ async function submitWithdrawal() {
 
   function updateQuote() {
     const amount = Number($('uswd-amount')?.value || 0);
-    const net = $('uswd-network')?.value || 'bsc';
+    const net = $('uswd-network')?.value || '';
+    const netConfig = (walletConfig?.networks || []).find(n => n.id === net);
     const amtText = amount > 0 ? fmtUsd(amount) + ' U' : '-';
     if ($('uswd-q-amount')) $('uswd-q-amount').textContent = amtText;
     if ($('uswd-q-receive')) $('uswd-q-receive').textContent = amtText;
@@ -398,11 +511,17 @@ async function submitWithdrawal() {
     try { quote = usdtWithdrawalQuote($('uswd-amount')?.value); } catch { /* invalid input stays unquoted */ }
     if ($('uswd-q-fee')) $('uswd-q-fee').textContent=amount>0&&quote?fmtUsd(quote.feeText)+' U':'-';
     if ($('uswd-q-total')) $('uswd-q-total').textContent=amount>0&&quote?fmtUsd(quote.totalText)+' U':'-';
-    if ($('uswd-q-network')) $('uswd-q-network').textContent = (walletConfig?.networks || []).find(n => n.id === net)?.name || net.toUpperCase();
-    if ($('uswd-q-balance')) $('uswd-q-balance').textContent = fmtUsd(walletProfile?.balances?.USDT || 0) + ' U';
+    if ($('uswd-q-network')) $('uswd-q-network').textContent = netConfig?.name || net || '-';
+    if ($('uswd-q-path')) $('uswd-q-path').textContent = netConfig ? `${netConfig.name}（USDT）` : '-';
+    if ($('uswd-q-balance')) $('uswd-q-balance').textContent = freshProfile ? fmtUsd(withdrawalUnitsText(withdrawableUnits(freshProfile))) + ' U' : '-';
+    if ($('uswd-leverage-hint')) $('uswd-leverage-hint').hidden = !freshProfile?.leverageCredit?.hasAccount;
+    if ($('uswd-max-amount')) $('uswd-max-amount').textContent = freshProfile ? fmtUsd(withdrawalUnitsText(maxUsdtWithdrawal(freshProfile))) : '-';
+    if ($('uswd-max')) $('uswd-max').disabled = !freshProfile || submitting || maxUsdtWithdrawal(freshProfile) === 0n;
   }
 
   async function submit() {
+    if (submitting) return;
+    submitting = true;
     const btn = $('uswd-submit');
     if (btn) btn.disabled = true;
     try {
@@ -410,16 +529,28 @@ async function submitWithdrawal() {
       if (!connectedWalletAddress || walletProfile?.address?.toLowerCase() !== connectedWalletAddress.toLowerCase()) {
         throw new Error('当前连接钱包核对失败，请重新连接钱包');
       }
+      const guard = withdrawalWalletGuard();
       const amountRaw = String($('uswd-amount').value || '').trim();
       const amountNum = Number(amountRaw);
       if (!Number.isFinite(amountNum) || amountNum <= 0) throw new Error('请输入有效的提现金额');
       if (amountNum < 1) throw new Error('最小提现金额为 1 USDT');
-      assertMultipleOfTen(amountNum);
-      assertWithdrawalBalance(amountRaw);
       const network = $('uswd-network').value;
       if (!network) throw new Error('请选择提现网络');
-      setStatus('正在提交...', 'info');
-      const fingerprint = `${connectedWalletAddress}:${network}:${amountRaw}`;
+      // 提现只能回到当前连接的钱包地址，后端会再次强校验
+      const toAddress = String(connectedWalletAddress || '').trim();
+      setStatus('正在核对最新余额...', 'info');
+      freshProfile = null;
+      updateQuote();
+      await loadWalletConfig();
+      guard();
+      updateWithdrawRuleHints();
+      if (!walletConfig.withdrawalEnabled) throw new Error('提现功能暂未开放');
+      freshProfile = await refreshWithdrawalProfile();
+      updateQuote();
+      assertMultipleOfTen(amountRaw);
+      assertWithdrawalBalance(amountRaw, freshProfile);
+      guard();
+      const fingerprint = `${connectedWalletAddress}:${network}:${toAddress}:${amountRaw}`;
       let pending = {};
       try { pending = JSON.parse(sessionStorage.getItem('wg_pending_withdrawal') || '{}'); } catch { /* reset below */ }
       const requestId = pending.fingerprint === fingerprint && pending.requestId
@@ -431,7 +562,8 @@ async function submitWithdrawal() {
       setStatus('请在钱包中签名确认提现...', 'info');
       const timestamp = String(Date.now());
       const message = `Solvex 提现确认：${amountRaw} USDT${walletConfig?.withdrawalFeeBps ? '（另收2%手续费）' : ''}，编号 ${requestId}，时间：${timestamp}`;
-      const signature = await connectedProvider.request({ method:'personal_sign', params:[message, connectedWalletAddress] });
+      const signature = await window.solvexWalletBridge.signMessage(message);
+      guard();
       const result = await walletApi('/api/wallet/withdrawals', {
         method:'POST', headers:{ 'Idempotency-Key':requestId }, body:JSON.stringify({
           asset:'USDT', network, amount:amountRaw, signature, timestamp,
@@ -440,22 +572,25 @@ async function submitWithdrawal() {
       sessionStorage.removeItem('wg_pending_withdrawal');
       $('uswd-amount').value = '';
       setStatus('提现申请已提交', 'ok');
+      freshProfile = null;
+      try { freshProfile = await refreshWithdrawalProfile(); } catch { /* committed; next attempt refreshes again */ }
       updateQuote();
-      if (typeof loadWalletProfile === 'function') await loadWalletProfile();
     } catch (e) {
       if (Number(e?.code) === 4001 || /denied|rejected|cancel/i.test(e?.message || '')) { setStatus('已取消提现', 'info'); return; }
       const raw = String(e?.message || '');
       // 后端业务校验信息均为中文（如“必须为 10 的整数倍”），直接透传；技术性英文错误用兜底文案
       setStatus(/[\u4e00-\u9fa5]/.test(raw) ? raw : '提现失败，请重试', 'error');
     } finally {
-      if (btn) btn.disabled = false;
+      submitting = false;
+      updateQuote();
+      if (btn) btn.disabled = !walletConfig?.withdrawalEnabled || !freshProfile;
     }
   }
 
   function loadRecords() {
     setStatus('加载中...', 'info');
     try {
-      const list = walletProfile?.withdrawals || [];
+      const list = uniqueWithdrawals(walletProfile?.withdrawals);
       const tbody = $('uswd-records-body');
       if (!tbody) return;
       if (!list.length) {
@@ -469,12 +604,13 @@ async function submitWithdrawal() {
         const amt = escapeHtml(displayAccountAmount(r.amount));
         const status = escapeHtml(walletStatusLabel(r.status));
         const hash = escapeHtml(r.txHash || '');
+        const refunded = r.status === 'refunded' || r.status === 'rejected';
         return `<tr>
           <td>${time}</td>
           <td>${net}</td>
-          <td>${amt}${Number(r.fee || 0)>0?`<small style="display:block">手续费 ${escapeHtml(displayAccountAmount(r.fee))}</small>`:''}</td>
-          <td><span class="status-chip ${escapeHtml(r.status)}">${status}</span></td>
-          <td>${hash ? `<a href="${escapeHtml(r.explorerUrl || '#')}" target="_blank" rel="noopener" style="color:#1c5cad">${escapeHtml(shortAddr(hash))}</a>` : '-'}</td>
+          <td class="${refunded ? 'up' : 'down'}">${refunded ? '+' : '−'}${amt}${Number(r.fee || 0)>0?`<small style="display:block">手续费 ${escapeHtml(displayAccountAmount(r.fee))}</small>`:''}</td>
+          <td><span class="status-chip ${escapeHtml(r.status)}">${refunded ? '已退回（未出款）' : status}</span></td>
+          <td>${hash ? `<a href="${escapeHtml(r.explorerUrl || '#')}" target="_blank" rel="noopener" style="color:#1c5cad">${escapeHtml(shortAddr(hash))}</a>` : refunded ? '未转出' : '-'}</td>
         </tr>`;
       }).join('');
       setStatus('');
@@ -484,25 +620,42 @@ async function submitWithdrawal() {
   }
 
   async function open() {
+    if (submitting) return;
+    const sequence = ++opening;
     ensureModal();
-    // 配置仅在页面初始化时加载一次；若当时恰逢服务重启/网络抖动导致失败，此处兜底重新拉取，
-    // 避免 walletConfig 为 null 时误报“服务器尚未配置 PLATFORM_WITHDRAWAL_ADDRESS”
-    if (!walletConfig) {
-      try { await loadWalletConfig(); } catch { /* 下方按状态分支提示 */ }
+    freshProfile = null;
+    document.getElementById('usdt-withdrawal-modal').classList.add('awd-show');
+    switchTab('form');
+    $('uswd-submit').disabled = true;
+    setStatus('正在读取最新余额...', 'info');
+    updateQuote();
+    try {
+      const guard = withdrawalWalletGuard();
+      await loadWalletConfig();
+      guard();
+      if (sequence !== opening) return;
+      freshProfile = await refreshWithdrawalProfile();
+    } catch (error) {
+      if (sequence !== opening) return;
+      setStatus(error.message || '余额读取失败，请重新打开提现', 'error');
+      updateQuote();
+      return;
     }
+    if (sequence !== opening) return;
     updateWithdrawRuleHints();
     // 填充网络选项
     const netSelect = $('uswd-network');
     if (netSelect && walletConfig?.networks) {
       netSelect.innerHTML = walletConfig.networks.map(n => `<option value="${escapeHtml(n.id)}">${escapeHtml(n.name)}</option>`).join('');
-      if (walletConfig.networks.some(n => n.id === 'bsc')) netSelect.value = 'bsc';
+      const preferred = walletConfig.networks.find(n => n.id === walletConfig.depositNetwork) || walletConfig.networks[0];
+      if (preferred) netSelect.value = preferred.id;
     }
-    // 填充当前连接钱包地址（只读）
+    // BSC 收款地址固定为当前连接钱包，只读展示
     const addrEl = $('uswd-to-address');
     const addr = String(connectedWalletAddress || '').trim();
     if (addrEl) {
-      addrEl.textContent = addr ? shortAddr(addr) : '未连接钱包';
-      addrEl.title = addr;
+      addrEl.textContent = addr || '未连接钱包';
+      addrEl.title = addr || '';
     }
     // 检查提现是否启用
     if (!walletConfig) {
@@ -514,15 +667,25 @@ async function submitWithdrawal() {
     } else {
       setStatus('');
     }
-    document.getElementById('usdt-withdrawal-modal').classList.add('awd-show');
-    switchTab('form');
+    $('uswd-submit').disabled = !walletConfig?.withdrawalEnabled || !addr;
     updateQuote();
   }
 
   function close() {
+    opening += 1;
     const m = $('usdt-withdrawal-modal');
     if (m) m.classList.remove('awd-show');
   }
+
+  window.addEventListener('walletstatechange', () => {
+    freshProfile = null;
+    opening += 1;
+    if ($('usdt-withdrawal-modal')?.classList.contains('awd-show')) {
+      setStatus('钱包状态已变化，请重新打开提现', 'error');
+      $('uswd-submit').disabled = true;
+      updateQuote();
+    }
+  });
 
   window.USDTWithdrawal = { open, close };
 })();

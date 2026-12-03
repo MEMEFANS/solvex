@@ -37,7 +37,9 @@ export async function signWalletOperation(message: string) {
   const bridge = await fundsBridge();
   const provider = bridge.provider();
   if (!provider || !address) throw new Error('请先连接钱包');
-  const signature = String(await provider.request({ method: 'personal_sign', params: [message, address] }));
+  const signature = String(await (typeof bridge.signMessage === 'function'
+    ? bridge.signMessage(message)
+    : provider.request({ method: 'personal_sign', params: [message, address] })));
   if (walletAddress() !== address) throw new Error('钱包已切换，请重新确认');
   return signature;
 }

@@ -397,8 +397,8 @@ export function createAiManagedService({ platformService, walletService, fetchCa
     return { running:active.length > 0, autoCompound:false,
       copyTradeUnlocked: unlock.active, unlockDaysLeft: unlock.daysLeft,
       unlockExpiresAt: unlock.expiresAt ? iso(unlock.expiresAt) : null,
-      unlockCostA: formatUnits(COPY_TRADE_UNLOCK_A, A_TOKEN_DECIMALS), unlockDays: COPY_TRADE_UNLOCK_DAYS,
-      aixBalance: aTokenService ? formatUnits(BigInt(aTokenService.balanceA(address) || 0n), A_TOKEN_DECIMALS) : '0',
+      unlockCostA: '0', unlockDays: COPY_TRADE_UNLOCK_DAYS,
+      aixBalance: '0',
       minPrincipal: formatUnits(COPY_TRADE_MIN_PRINCIPAL, USDT_DECIMALS), exitDelayHours: COPY_TRADE_EXIT_DELAY_MS / 3_600_000,
       exitPending: exitingBatches.length > 0,
       exitPayoutAt: exitingBatches.length ? iso(Number(exitingBatches[0].payoutAt)) : null,
@@ -414,14 +414,7 @@ export function createAiManagedService({ platformService, walletService, fetchCa
     if (capital < COPY_TRADE_MIN_PRINCIPAL) throw new Error(`跟单金额最低 ${formatUnits(COPY_TRADE_MIN_PRINCIPAL, USDT_DECIMALS)} USDT`);
     const dayStartAt = startOfDay(now, timezoneOffsetMs, dayMs);
     const daySlotTarget = Math.max(1, Math.min(slotsPerDay, Math.ceil((dayStartAt + dayMs - now) / slotMs)));
-    // 合约跟单采用 VIP 会员制：需先单独「开通 VIP」（销毁 100 SVX / 30 天），VIP 有效才能跟单；
-    // 跟单本身只扣 USDT 本金，不再扣 SVX（SVX 在 unlock() 开通/续费时一次性销毁）。
-    // 老用户兼容：上线前已有跟单批次且从未开通的钱包，首次跟单赠送一次 30 天 VIP，不补收。
-    const unlock = unlockInfo(state, now);
-    const grandfathered = !state.copyTradeUnlockedAt && state.batches.some(b => b.status === 'active' || b.status === 'redeemed' || b.status === 'expired');
-    if (!unlock.active && !grandfathered) {
-      throw new Error(`请先开通 VIP 跟单权益（销毁 ${formatUnits(COPY_TRADE_UNLOCK_A, A_TOKEN_DECIMALS)} 枚 SVX / ${COPY_TRADE_UNLOCK_DAYS} 天），开通后即可开始跟单`);
-    }
+    // SVX 已下线：跟单不再需要销毁 SVX 开通 VIP，直接允许开启（仅扣 USDT 本金）。
     // 新 batch：30 天锁仓（lockUntilAt），无到期日（expiresAt 设 3650 天≈10 年）
     walletService.debitBalance?.(address, 'USDT', capital);
     const copyTradeUnlockedAt = state.copyTradeUnlockedAt || (grandfathered ? now : null); // 老用户赠送一次 30 天 VIP
@@ -440,24 +433,13 @@ export function createAiManagedService({ platformService, walletService, fetchCa
     if (!db.aiRewardById(startId)) db.insertAiReward({ id:startId, batchId:batch.id, wallet:address, amountUnits:(-capital).toString(), rewardDate:new Date(now).toISOString().slice(0, 10), slotAt:now, createdAt:now, source:'platform', kind:'start' });
     return present(read(address), address);
   }
-  // 开通 / 续费 VIP 跟单权益：销毁 100 枚 SVX = 30 天权益。跟单（start）不再扣 SVX。
+  // SVX 已下线：不再销毁 SVX 开通权益，调用即直接生效（保留接口兼容旧前端）。
   async function unlock(address) {
-    if (!aTokenService) throw new Error('跟单 VIP 服务未启用');
     const now = clock();
     const state = read(address);
-    const info = unlockInfo(state, now);
-    if (info.active) throw new Error(`VIP 跟单权益有效中（剩余 ${info.daysLeft} 天），到期后再续费即可`);
-    const isRenew = Boolean(state.copyTradeUnlockedAt);
-    const aBalance = BigInt(aTokenService.balanceA(address) || 0n);
-    if (aBalance < COPY_TRADE_UNLOCK_A) {
-      throw new Error(`${isRenew ? '续费' : '开通'} VIP 跟单权益需销毁 ${formatUnits(COPY_TRADE_UNLOCK_A, A_TOKEN_DECIMALS)} 枚 SVX（${COPY_TRADE_UNLOCK_DAYS} 天权益），当前 SVX 余额不足（持有 ${formatUnits(aBalance, A_TOKEN_DECIMALS)} 枚）`);
-    }
-    walletService.debitBalance?.(address, 'A', COPY_TRADE_UNLOCK_A);
-    // VIP 开通/续费固定销毁 100 枚（不受销毁开关影响）
-    aTokenService.burn(COPY_TRADE_UNLOCK_A, 'copy_trade', `${isRenew ? '续费' : '开通'} VIP 跟单权益销毁 ${formatUnits(COPY_TRADE_UNLOCK_A, A_TOKEN_DECIMALS)} 枚`);
     state.copyTradeUnlockedAt = now;
     persist(address, state);
-    console.log(`[AI托管] ${address} ${isRenew ? '续费' : '开通'} VIP 跟单权益，有效期至 ${iso(now + COPY_TRADE_UNLOCK_DAYS * DAY_MS)}`);
+    console.log(`[AI托管] ${address} 已开通跟单权益（无需 SVX），有效期至 ${iso(now + COPY_TRADE_UNLOCK_DAYS * DAY_MS)}`);
     return present(read(address), address);
   }
   // 退出跟单：提交后立即停止计息（含已产生但未跨结算窗口的收益一并入账），进入「退出中」，

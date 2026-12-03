@@ -41,9 +41,14 @@ const abs = value => value < 0n ? -value : value;
 const nowIso = () => new Date().toISOString();
 const id = prefix => `${prefix}_${crypto.randomBytes(8).toString('hex')}`;
 
+// EVM 地址展示/存储使用校验和，内部 key 统一小写，保证账本键与既有比较逻辑一致。
+function displayAddress(value) {
+  const text = String(value || '').trim();
+  if (!isAddress(text)) throw new Error('无效的钱包地址');
+  return getAddress(text);
+}
 function addressKey(value) {
-  if (!isAddress(String(value || ''))) throw new Error('无效的钱包地址');
-  return getAddress(String(value)).toLowerCase();
+  return displayAddress(value).toLowerCase();
 }
 function units(value, decimals, label, allowZero = false) {
   let result;
@@ -78,7 +83,7 @@ export function createPlatformService({ dataRoot, walletService }) {
   function findWashMatch(address, product, symbol, side, ts) {
     if (!pointsService) return null;
     const window = Number(pointsService.rules?.wash_window_ms) || 120_000;
-    const addr = String(getAddress(address)).toLowerCase();
+    const addr = addressKey(address);
     for (let i = state.fills.length - 1; i >= 0; i--) {
       const f = state.fills[i];
       const t = Date.parse(f.createdAt);
@@ -195,7 +200,7 @@ export function createPlatformService({ dataRoot, walletService }) {
     }
   }
   function audit(address, type, details = {}) {
-    state.audit.push({ id:id('evt'), address:address ? getAddress(address) : null, type, createdAt:nowIso(), ...details });
+    state.audit.push({ id:id('evt'), address:address ? displayAddress(address) : null, type, createdAt:nowIso(), ...details });
     if (state.audit.length > 20_000) state.audit.splice(0, state.audit.length - 20_000);
   }
   function account(address) {
@@ -207,13 +212,13 @@ export function createPlatformService({ dataRoot, walletService }) {
       const existing = database.loadPlatformAccount?.(address);
       if (existing && typeof existing === 'object' && !Array.isArray(existing)) {
         state.accounts[key] = existing;
-        if (!state.accounts[key].address) state.accounts[key].address = getAddress(address);
+        if (!state.accounts[key].address) state.accounts[key].address = displayAddress(address);
       } else {
-        state.accounts[key] = { address:getAddress(address), spot:{}, perps:{}, strategyBalanceUnits:'0', internalStrategies:{}, staking:{ principalUnits:'0', rewardUnits:'0', rewardRemainder:'0', updatedAt:Date.now() } };
+        state.accounts[key] = { address:displayAddress(address), spot:{}, perps:{}, strategyBalanceUnits:'0', internalStrategies:{}, staking:{ principalUnits:'0', rewardUnits:'0', rewardRemainder:'0', updatedAt:Date.now() } };
       }
     }
     const user = state.accounts[key];
-    user.address = getAddress(address);
+    user.address = displayAddress(address);
     if (!user.spot || typeof user.spot !== 'object' || Array.isArray(user.spot)) user.spot = {};
     if (user.spotBtcUnits !== undefined && user.spot.BTC === undefined) user.spot.BTC = String(user.spotBtcUnits);
     delete user.spotBtcUnits;
@@ -296,7 +301,7 @@ export function createPlatformService({ dataRoot, walletService }) {
     return reward > 0n;
   }
   function recordFill(address, data) {
-    const fill = { id:id('fill'), address:getAddress(address), createdAt:nowIso(), ...data };
+    const fill = { id:id('fill'), address:displayAddress(address), createdAt:nowIso(), ...data };
     state.fills.push(fill);
     if (state.fills.length > 10_000) state.fills.splice(0, state.fills.length - 10_000);
     return fill;
@@ -449,7 +454,7 @@ export function createPlatformService({ dataRoot, walletService }) {
       }
       walletService.debitBalance(address, 'USDT', reserved);
     }
-    const order = { id:id('ord'), address:getAddress(address), symbol, product, type:orderType, side, sizeUnits:quantity.toString(), limitPriceUnits:limit.toString(), triggerPriceUnits:orderType === 'trigger' ? limit.toString() : '0', triggerDirection, leverage:lev, marginMode: product === 'perp' ? normalizeMarginMode(body.marginMode) : 'isolated', reduceOnly, reservedUnits:reserved.toString(), reserveAsset, status:'open', createdAt:nowIso(), clientOrderId:String(body.clientOrderId || ''), requestHash:String(body.requestHash || '') };
+    const order = { id:id('ord'), address:displayAddress(address), symbol, product, type:orderType, side, sizeUnits:quantity.toString(), limitPriceUnits:limit.toString(), triggerPriceUnits:orderType === 'trigger' ? limit.toString() : '0', triggerDirection, leverage:lev, marginMode: product === 'perp' ? normalizeMarginMode(body.marginMode) : 'isolated', reduceOnly, reservedUnits:reserved.toString(), reserveAsset, status:'open', createdAt:nowIso(), clientOrderId:String(body.clientOrderId || ''), requestHash:String(body.requestHash || '') };
     state.orders.push(order); audit(address, 'order_open', { orderId:order.id }); save();
     if (Number(markPrice) > 0) processMarkPrice(product, symbol, markPrice);
     return order;
@@ -1144,6 +1149,26 @@ export function createPlatformService({ dataRoot, walletService }) {
     }));
     return { items, total:rows.length, current:items.find(item => item.isCurrent) || null };
   }
+  // 逐仓/全仓永续持仓的轻量只读快照：体验额度强平扫描用，避免为拿持仓跑完整 profile。
+  function perpPositions(address) {
+    const user = account(address);
+    const out = [];
+    for (const symbol of PLATFORM_SYMBOLS) {
+      const pos = user.perps[symbol];
+      const size = BigInt(pos?.sizeUnits || '0');
+      if (size === 0n) continue;
+      out.push({
+        symbol,
+        size: formatUnits(abs(size), ASSET_DECIMALS),
+        side: size > 0n ? 'sell' : 'buy',
+        entryPrice: formatUnits(BigInt(pos.entryPriceUnits || '0'), PRICE_DECIMALS),
+        leverage: normalizeLeverage(pos.leverage),
+        marginMode: normalizeMarginMode(pos.marginMode),
+      });
+    }
+    return out;
+  }
+
   return {
     database,
     setATokenPriceProvider: (fn) => { aTokenPriceProvider = typeof fn === 'function' ? fn : null; },
@@ -1153,6 +1178,7 @@ export function createPlatformService({ dataRoot, walletService }) {
     cancelOrder:(...args) => transact(() => cancelOrder(...args)),
     findExecution,
     perpTrade:(...args) => transact(() => perpTrade(...args)),
+    perpPositions:(...args) => transact(() => perpPositions(...args)),
     placeOrder:(...args) => transact(() => placeOrder(...args)),
     processMarkPrice:(...args) => transact(() => processMarkPrice(...args)),
     setReferralService,

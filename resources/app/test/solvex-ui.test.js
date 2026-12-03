@@ -7,7 +7,7 @@ const publicDir=path.resolve(import.meta.dirname,'../public');
 const output=path.resolve(import.meta.dirname,'../../../output/solvex-model-20261110');fs.mkdirSync(output,{recursive:true});
 const wallet='0x'+'1'.repeat(40),now=Date.now(),unit=10n**18n,A=n=>(BigInt(n)*unit).toString();
 const term={days:30,minCoins:'1000',midCoins:'2000',highCoins:'10000',lowRatePct:25,midRatePct:45,highRatePct:55};
-const energy={planId:'energy',label:'能量',energy:true,days:100,dailyRateBps:100,minCoins:'1'};
+const energy={planId:'energy30',label:'能量·30天',energy:true,days:30,dailyRateBps:333,minCoins:'1'};
 const tiers=[{key:'t500',enabled:true,label:'500U档',priceUsdt:'500',dividendPct:30,members:8},{key:'t1000',enabled:false,label:'1000U档',priceUsdt:'1000',dividendPct:70,members:0}];
 const profile={userId:'DEMO001',balances:{A:'2500',USDT:'500'},liquidity:{enabled:false,status:'pending'},zones:{alpha:A(2000),beta:'0'},nodeTerm:term,
  nodes:[{id:'node_demo',status:'active',principal:'1000',interest:'250',payout:'1250',ratePct:25,days:30,progressPct:20,expiresAt:now+24*86400000}],

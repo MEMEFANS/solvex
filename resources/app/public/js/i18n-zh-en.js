@@ -1,5 +1,6 @@
 // zh→en dictionary — lazy-loaded
 window.I18nDict = {
+    '探索 Solvex':'Explore Solvex', '群聊':'Group Chat',
     '奖品范围 100–500 枚 SVX，具体档位概率不对外公开。': 'Prize range: 100–500 SVX; tier probabilities are not disclosed.',
     // ===== v62 补全：扫描全站源码发现的未覆盖文案 =====
     'VIP 已于':'VIP expired on', 'SVX 已':'SVX ', '（随机浮动）':'(randomized)',
@@ -2536,7 +2537,7 @@ window.I18nDict = {
     '，不玩黑箱。': ', no black boxes.',
     '三步，': 'Three steps,',
     '现在就开始': 'start now',
-    '—— OKX / MetaMask 等主流 Web3 钱包一键登录，无需注册': '— One-click login with OKX / MetaMask and other mainstream Web3 wallets, no registration',
+    '—— OKX / MetaMask 等主流 Web3 钱包一键登录，无需注册': '— One-click login with MetaMask and other Web3 wallets, no registration',
     '—— BNB Smart Chain 链上到账，自动入金': '— Credited on BNB Smart Chain, deposits in automatically',
     '开始参与': 'Start participating',
     '—— 现货、合约、矿机、质押、跟单，任你组合': '— Spot, futures, rigs, staking, copy trading — combine as you like',
@@ -2767,7 +2768,7 @@ window.I18nDict = {
     'Solvex 新手三步': 'Solvex Beginner\'s Three Steps',
     '三步开启交易': 'Three steps to start trading',
     '打开 Solvex Exchange，点击右上角': 'Open Solvex Exchange and click the top-right',
-    '，使用 OKX / MetaMask 等 Web3 钱包一键授权登录，': ', log in with one click via OKX / MetaMask and other Web3 wallets,',
+    '，使用 OKX / MetaMask 等 Web3 钱包一键授权登录，': ', log in with one click via MetaMask and other Web3 wallets,',
     '资产自持': 'self-custody',
     '选择': 'Choose',
     '网络充值 USDT，链上到账自动入金，链上交易全程可查。': 'to deposit USDT on-chain; credited on-chain automatically, all on-chain trades fully traceable.',
@@ -2823,7 +2824,7 @@ window.I18nDict = {
     'K 线与价格直连': 'K-lines and prices direct connection',
     '币安实时数据': 'Binance real-time data',
     '，7×24 不间断': ', 7×24 nonstop',
-    'OKX / MetaMask 钱包直连': 'OKX / MetaMask wallet direct connection',
+    'OKX / MetaMask 钱包直连': 'MetaMask wallet direct connection',
     '主流 Web3 钱包一键登录，': 'One-click login with mainstream Web3 wallets,',
     '资产始终自持': 'assets always self-custodied',
     '透明机制 · 不玩黑箱': 'Transparent mechanism · No black boxes',

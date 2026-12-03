@@ -148,6 +148,29 @@ try {
     '上限改成 2 后第 3 个钱包应被拒绝',
   );
 
+  // Existing three-wallet devices gain two slots; no binding or balance reset.
+  const fiveRoot = tempRoot('five'), fiveService = createWalletService({ dataRoot:fiveRoot, networks:[] });
+  const threeGuard = createDeviceService({database:fiveService.database,maxWalletsPerDevice:3});
+  fiveService.setDeviceGuard(threeGuard);
+  const fiveWallets = Array.from({length:7},()=>Wallet.createRandom());
+  for(const item of fiveWallets.slice(0,3))await login(fiveService,item,device('upgrade-five','F'));
+  await assert.rejects(()=>login(fiveService,fiveWallets[3],device('upgrade-five','F')),e=>e.code==='DEVICE_LIMIT_EXCEEDED');
+  const fiveGuard=createDeviceService({database:fiveService.database});fiveService.setDeviceGuard(fiveGuard);
+  assert.equal(fiveGuard.maxWalletsPerDevice,5);
+  for(const item of fiveWallets.slice(3,5))await login(fiveService,item,device('upgrade-five','F'));
+  assert.equal(fiveGuard.listDevices().devices[0].bindings.length,5);
+  await assert.rejects(()=>login(fiveService,fiveWallets[5],device('upgrade-five','F')),e=>e.code==='DEVICE_LIMIT_EXCEEDED'&&e.details?.limit===5&&e.message.includes('5'));
+  await login(fiveService,fiveWallets[0],device('upgrade-five','F'));
+  await assert.rejects(()=>login(fiveService,fiveWallets[5],device('cleared-five','F')),e=>e.code==='DEVICE_LIMIT_EXCEEDED');
+  assert.equal(fiveGuard.listDevices().devices[0].bindings.length,5);
+  fiveGuard.removeBinding(fiveGuard.listDevices().devices[0].deviceId,fiveWallets[1].address);
+  await login(fiveService,fiveWallets[5],device('upgrade-five','F'));
+  assert.equal(fiveGuard.listDevices().devices[0].bindings.length,5);
+  closeDatabase(fiveRoot);
+  const reopened=createWalletService({dataRoot:fiveRoot,networks:[]}), reopenedGuard=createDeviceService({database:reopened.database});reopened.setDeviceGuard(reopenedGuard);
+  assert.equal(reopenedGuard.listDevices().devices[0].bindings.length,5);
+  await assert.rejects(()=>login(reopened,fiveWallets[6],device('upgrade-five','F')),e=>e.code==='DEVICE_LIMIT_EXCEEDED'&&e.details?.limit===5);
+  console.log('PASS device limit: default five wallets, migration from three, sixth rejected, repeat login, unbinding and restart persistence');
   console.log('device limit tests passed');
 } finally {
   for (const root of roots) closeDatabase(root);

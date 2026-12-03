@@ -2,18 +2,9 @@ import template from '../../legacy/index.html?raw';
 import { pageNames, readRoute } from './routes';
 import { runtimeScriptUrl, walletConnectorUrl } from './runtime-assets';
 import { toast } from 'sonner';
-import { reloadLatestPage } from './module-recovery';
+import { loadLegacyStyles } from './legacy-styles';
+export { loadLegacyStyles } from './legacy-styles';
 export { pageNames } from './routes';
-let legacyStylesPromise: Promise<void> | undefined;
-export function loadLegacyStyles() {
-  // Vite deduplicates preload URLs, but a second import can resolve before
-  // the first stylesheet's load event. All callers must await this promise.
-  return legacyStylesPromise ||= import('../../legacy/styles.css').then(() => {
-    if (getComputedStyle(document.documentElement).getPropertyValue('--solvex-legacy-ready').trim() !== '1') {
-      throw new Error('页面样式加载失败，请重新加载');
-    }
-  });
-}
 export function installLegacyDOM() {
   window.WG_REACT_APP = true;
   const parsed = new DOMParser().parseFromString(template, 'text/html');
@@ -21,7 +12,7 @@ export function installLegacyDOM() {
   ['platform-announce-list', 'platform-announce-modal', 'trade-market-picker'].forEach(id => { const node = parsed.getElementById(id); if (node) host.append(node); });
   parsed.querySelectorAll('.tab-panel').forEach(panel => {
     panel.classList.remove('active');
-    if (panel.id === 'tab-earn' || panel.id === 'tab-referrals' || panel.id === 'tab-account' || panel.id === 'tab-leaderboard' || panel.id === 'tab-support' || panel.id === 'tab-community-chat' || panel.id === 'tab-ai-managed' || panel.id === 'tab-partner-plan') panel.replaceChildren();
+    if (panel.id === 'tab-earn' || panel.id === 'tab-referrals' || panel.id === 'tab-account' || panel.id === 'tab-leaderboard' || panel.id === 'tab-support' || panel.id === 'tab-community-chat' || panel.id === 'tab-ai-managed') panel.replaceChildren();
     host.append(panel);
   });
   const compat = document.createElement('div');
@@ -101,7 +92,7 @@ async function startRuntimeOnce() {
   // independent and can download together, shaving several round trips on
   // mobile networks without changing their initialization order.
   const { page: entryPage } = readRoute();
-  const entryStyles = ['earn', 'referrals', 'leaderboard'].includes(entryPage) ? Promise.resolve() : loadLegacyStyles();
+  const entryStyles = ['referrals', 'leaderboard'].includes(entryPage) ? Promise.resolve() : loadLegacyStyles();
   const presentation = Promise.all([loadScript('theme'), loadScript('i18n')]);
   const dependencies = Promise.all([loadScript('account-action-guard'), loadScript('core'), loadScript('device-id'), loadScript('portal-shared'), loadScript('page-loader')]);
   // The connector is independent; fetch it alongside core rather than after wallet.js.
@@ -117,44 +108,29 @@ async function startRuntimeOnce() {
   const legacySwitch = window.switchTab;
   let routeRequest = 0;
   window.switchTab = async page => {
-    if (page === 'shareholder') page = 'partner-plan';
+    if (page === 'shareholder') page = 'trade';
     if (!pageNames[page]) return false;
     const request = ++routeRequest;
-    if (!['earn','referrals','leaderboard'].includes(page)) {
+    if (!['referrals','leaderboard'].includes(page)) {
       try { await loadLegacyStyles(); }
       catch {
-        if (request === routeRequest) toast.error('页面样式未加载完成，请重新加载后重试', { action: { label: '重新加载', onClick: reloadLatestPage } });
+        if (request === routeRequest) toast.error('页面资源暂时加载失败，请重试', { id:'legacy-style-load', action: { label: '重试', onClick: () => { void window.switchTab(page); } } });
         return false;
       }
     }
     if (request !== routeRequest) return false;
+    toast.dismiss('legacy-style-load');
     const result = await legacySwitch(page);
     if (result && document.getElementById('tab-' + page)?.classList.contains('active')) {
       const hash = '#/' + page;
-      // 保留 #/earn/<子页签> 深链接，交给 EarnPage 解析成合并后的页签与区块。
-      if (location.hash !== hash && !location.hash.startsWith(hash + '/')) history.pushState(null, '', hash);
+      if (location.hash !== hash) history.pushState(null, '', hash);
     }
     return result;
-  };
-  window.earnSwitch = sub => {
-    if (sub === 'team') { void window.switchTab('referrals'); return; }
-    if (sub === 'shareholder') { void window.switchTab('partner-plan'); return; }
-    history.replaceState(null, '', '#/earn/' + sub);
-    if (!document.getElementById('tab-earn')?.classList.contains('active')) void window.switchTab('earn');
-    window.dispatchEvent(new CustomEvent('earntabchange', { detail: sub }));
   };
   const fromURL = () => readRoute().page;
   window.addEventListener('popstate', () => { void window.switchTab(fromURL()); });
   await window.switchTab(fromURL());
   // An optional announcement must not hold the wallet or current page hostage.
   void loadScript('announcement').catch(() => {});
-  if ('serviceWorker' in navigator && !import.meta.env.DEV) void navigator.serviceWorker.register('/sw.js?v=20261113-module-recovery-1').catch(() => {});
-}
-let legacyEarn: Promise<void> | undefined;
-export async function showLegacyEarn(tab: string, isCurrent = () => true) {
-  await loadLegacyStyles();
-  if (!isCurrent()) return;
-  legacyEarn ||= window.loadPageFeature('earn').catch(error => { legacyEarn = undefined; throw error; });
-  await legacyEarn;
-  if (isCurrent()) window.LegacyEarn?.show(tab);
+  if ('serviceWorker' in navigator && !import.meta.env.DEV) void navigator.serviceWorker.register('/sw.js?v=20261116-style-recovery-1').catch(() => {});
 }

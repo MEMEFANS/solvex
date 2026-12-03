@@ -156,6 +156,29 @@ export function createCommunityApi({
         res.end(body);
         return true;
       }
+      const messageVideoMatch = request.method === 'GET' && pathname.match(/^\/api\/community\/message-video\/(\d{1,12})$/);
+      if (messageVideoMatch) {
+        const video = service.getMessageVideo ? service.getMessageVideo(messageVideoMatch[1]) : null;
+        if (!video) return send(res, 404, { error: '视频不存在或已自动清理' });
+        const body = Buffer.from(video.data, 'base64');
+        const range = String(request.headers?.range || '');
+        let start = 0, end = body.length - 1, status = 200;
+        const match = range.match(/^bytes=(\d*)-(\d*)$/);
+        if (match) {
+          if (match[1]) start = Math.min(Number(match[1]), body.length - 1);
+          if (match[2]) end = Math.min(Number(match[2]), body.length - 1);
+          else end = Math.min(start + 1024 * 1024 - 1, body.length - 1);
+          if (start > end) return send(res, 416, { error: '视频范围无效' });
+          status = 206;
+        }
+        const chunk = body.subarray(start, end + 1);
+        res.writeHead(status, {
+          'Content-Type': video.mime, 'Content-Length': chunk.length,
+          ...(status === 206 ? { 'Content-Range': `bytes ${start}-${end}/${body.length}`, 'Accept-Ranges': 'bytes' } : { 'Accept-Ranges': 'bytes' }),
+          'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff', 'Cross-Origin-Resource-Policy': 'same-origin',
+        });
+        res.end(chunk); return true;
+      }
       if(groupService && request.method==='POST' && pathname.startsWith('/api/community/admin/')) {
         guardWrite(request);const actor=requireSession(request).address;const input=await readBody(request,8000);
         return send(res,200,groupService.moderate(scoped.group.number,actor,pathname.split('/').pop(),input));
@@ -186,11 +209,12 @@ export function createCommunityApi({
       if (request.method === 'POST' && pathname === '/api/community/messages') {
         guardWrite(request);
         const session = requireSession(request);
-        const payload = await readBody(request, 600_000);
+        const payload = await readBody(request, 30 * 1024 * 1024);
         return send(res, 200, service.postMessage(session.address, {
           body: payload.body,
           clientId: payload.clientId,
           image: payload.image,
+          video: payload.video,
         }));
       }
       // POST /api/community/profile { nickname, avatar? }
@@ -250,6 +274,7 @@ export function createCommunityApi({
       // ── 红包 ──
       // POST /api/community/red-packets { asset, algorithm, total, count, greeting, clientId, expiresInHours }
       if (request.method === 'POST' && pathname === '/api/community/red-packets') {
+        if (!redPacketService) return send(res, 410, { error:'红包功能已下线', code:'FEATURE_RETIRED' });
         guardWrite(request);
         const session = requireSession(request);
         const payload = await readBody(request, 16_000);
@@ -257,6 +282,7 @@ export function createCommunityApi({
       }
       const grabMatch = pathname.match(/^\/api\/community\/red-packets\/([^/]+)\/grab$/);
       if (request.method === 'POST' && grabMatch) {
+        if (!redPacketService) return send(res, 410, { error:'红包功能已下线', code:'FEATURE_RETIRED' });
         guardWrite(request);
         const session = requireSession(request);
         const payload = await readBody(request, 8_000);
@@ -264,6 +290,7 @@ export function createCommunityApi({
       }
       const packetMatch = pathname.match(/^\/api\/community\/red-packets\/([^/]+)$/);
       if (request.method === 'GET' && packetMatch) {
+        if (!redPacketService) return send(res, 410, { error:'红包功能已下线', code:'FEATURE_RETIRED' });
         const viewer = getSession(request)?.address || '';
         return send(res, 200, redPacketService.getPacket(decodeURIComponent(packetMatch[1]), viewer));
       }

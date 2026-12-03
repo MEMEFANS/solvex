@@ -16,8 +16,6 @@ declare global {
     ensurePlatformSession: () => Promise<unknown>;
     disconnectWallet: () => Promise<void>;
     loadPageFeature: (name: string) => Promise<void>;
-    earnSwitch?: (name: string) => void;
-    LegacyEarn?: { show: (name: string) => void; deactivate?: () => void };
     ReferralRewards?: { load: (context: { isCurrent: () => boolean }) => Promise<void>; reset: () => void };
     Portal?: { invalidate: () => void; load: (page: string, force?: boolean) => Promise<void>; register: (name: string, page: { load?: () => void; reset?: () => void }) => void };
     I18n?: { current?: string };
@@ -29,6 +27,7 @@ declare global {
       config: () => WalletConfig | null;
       address: () => string;
       ensureSession: (trigger?: HTMLElement | null) => Promise<unknown>;
+      signMessage: (message: string) => Promise<string>;
       loadConfig: () => Promise<WalletConfig>;
       deposit: (networkId: string, amount: string, onStatus?: (text: string) => void) => Promise<string>;
       depositErrorMessage: (error: unknown) => string;

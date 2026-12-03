@@ -9,7 +9,7 @@ export function actionRefreshKeys(scope: ActionScope, wallet: Wallet): QueryKey[
   ];
   if (['claim', 'pool', 'upgrade', 'partner'].includes(scope)) keys.push(['team', address, revision], ['referral', address, revision], ['referral-rewards', address, revision]);
   if (['claim', 'partner', 'upgrade'].includes(scope)) keys.push(['ecosystem', 'shareholder', address, revision], ['partner-dividends', address, revision]);
-  if (scope === 'claim') keys.push(['ecosystem', 'blindbox', address, revision]);
+  if (scope === 'claim') keys.push(['ecosystem', 'blindbox', address, revision], ['team-received', address, revision]);
   if (['claim', 'upgrade', 'drive'].includes(scope)) keys.push(['ecosystem', 'match-pool', address, revision]);
   if (scope === 'drive') keys.push(['drive-quote', address, revision], ['svx-pool-price']);
   if (scope === 'deposit') keys.push(['wallet-deposit-balance', address]);

@@ -20,7 +20,7 @@ export function ChatMessageWindow({ messages, scrollRef, controlRef, header, ren
     count: messages.length + 1,
     getScrollElement: () => scrollRef.current,
     getItemKey: index => index ? messages[index - 1].id : 'history',
-    estimateSize: index => !index ? header ? 40 : 0 : messages[index - 1].kind === 'image' ? 280 : messages[index - 1].kind === 'red_packet' ? 190 : 75,
+    estimateSize: index => !index ? header ? 40 : 0 : messages[index - 1].kind === 'image' || messages[index - 1].kind === 'video' ? 280 : messages[index - 1].kind === 'red_packet' ? 190 : 75,
     overscan: 10,
     scrollMargin: padding,
     anchorTo: 'end',

@@ -1,6 +1,6 @@
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
-import { ArrowDown, ArrowLeft, Check, ChevronRight, Copy, Gift, Hash, ImagePlus, LoaderCircle, MessageCircle, Plus, Search, Send, Settings, Smile, UsersRound } from 'lucide-react';
+import { ArrowDown, ArrowLeft, Check, ChevronRight, Copy, Gift, Hash, ImagePlus, LoaderCircle, MessageCircle, Plus, Search, Send, Settings, Smile, UsersRound, Video } from 'lucide-react';
 import { toast } from 'sonner';
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog';
 import { useWallet } from '@/hooks/use-wallet';
@@ -9,6 +9,7 @@ import { useChatDraft } from '@/hooks/use-chat-draft';
 import { watchCommunity } from '@/lib/community-live';
 import { ChatMessageWindow } from '@/components/chat-message-window';
 import { ChatImage } from '@/components/chat-image';
+import { ChatVideo } from '@/components/chat-video';
 import type { ChatWindowControl } from '@/components/chat-message-window';
 import { chatLocalKey, readChatOutbox, saveChatOutboxItem, removeChatOutboxItem } from '@/lib/chat-local';
 import type { ChatOutboxItem } from '@/lib/chat-local';
@@ -102,6 +103,8 @@ function MessageRow({ message, group, isAdmin, onDelete, onRetry, compact = fals
         ? <div className="sx-message-bubble">该消息已被管理员撤回</div>
         : message.kind === 'image'
           ? <div className="sx-message-bubble sx-message-bubble-image">{message.pending ? <span className="sx-image-pending">图片发送中…</span> : <ChatImage id={message.id} group={group} available={message.imageAvailable} />}</div>
+          : message.kind === 'video'
+            ? <div className="sx-message-bubble sx-message-bubble-video">{message.pending ? <span className="sx-image-pending">视频发送中…</span> : <ChatVideo id={message.id} group={group} available={message.videoAvailable} />}</div>
           : <div className="sx-message-bubble">{String(message.body ?? '')}</div>}
       {mine && <small className="sx-message-delivery">{message.pending ? <><LoaderCircle size={11} className="sx-spin" />发送中</> : message.failed ? <button type="button" className="sx-message-retry" title={message.deliveryError || '发送结果未确认，重试不会重复发送'} onClick={onRetry}>未确认 · 点击重试</button> : <><Check size={11} />已发送</>}</small>}
     </div>
@@ -164,7 +167,9 @@ export default function CommunityPage() {
   const [draft, setDraft] = useChatDraft(localKey);
   const [sending, setSending] = useState(false);
   const [imageSending, setImageSending] = useState(false);
+  const [videoSending, setVideoSending] = useState(false);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const videoInputRef = useRef<HTMLInputElement | null>(null);
   const [busyPacket, setBusyPacket] = useState('');
   const [error, setError] = useState('');
   const [packetOpen, setPacketOpen] = useState(false);
@@ -510,7 +515,7 @@ export default function CommunityPage() {
   }
 
   async function send() {
-    if (sendInFlight.current || imageSending) return;
+    if (sendInFlight.current || imageSending || videoSending) return;
     const body = draft.trim();
     if (!body) return;
     if (!overviewRef.current?.authenticated) { toast.error('请先连接钱包并完成身份验证'); return; }
@@ -531,7 +536,7 @@ export default function CommunityPage() {
   // 发送图片：本地压缩到最长边 1280 / JPEG 82% 再上传，所有人可用
   async function pickImage(file?: File | null) {
     if (!file) return;
-    if (imageSending || sending) return;
+    if (imageSending || videoSending || sending) return;
     if (!/^image\/(png|jpeg|webp)$/.test(file.type)) { toast.error('仅支持 JPG、PNG、WebP 图片'); return; }
     const current = overviewRef.current;
     if (!current?.authenticated) { toast.error('请先连接钱包并完成身份验证'); return; }
@@ -587,6 +592,38 @@ export default function CommunityPage() {
         toast.error(caught instanceof Error ? caught.message : '图片发送失败，请重试');
       }
     } finally { setImageSending(false); if (imageInputRef.current) imageInputRef.current.value = ''; }
+  }
+
+  // 视频只上传原文件，聊天列表不加载内容；服务端限制 20MB，并在 24 小时后清理。
+  async function pickVideo(file?: File | null) {
+    if (!file) return;
+    if (videoSending || imageSending || sending) return;
+    if (!['video/mp4', 'video/webm', 'video/quicktime'].includes(file.type)) { toast.error('仅支持 MP4、WebM 或 MOV 视频'); return; }
+    if (file.size > 14 * 1024 * 1024) { toast.error('视频不能超过 14MB'); return; }
+    const current = overviewRef.current;
+    if (!current?.authenticated) { toast.error('请先连接钱包并完成身份验证'); return; }
+    setVideoSending(true);
+    const target = groupRef.current, scope = scopeRef.current, tempId = -Date.now(), clientId = newId('v');
+    try {
+      const duration = await new Promise<number>((resolve, reject) => {
+        const url = URL.createObjectURL(file), probe = document.createElement('video');
+        probe.preload = 'metadata'; probe.onloadedmetadata = () => { URL.revokeObjectURL(url); resolve(Number(probe.duration || 0)); };
+        probe.onerror = () => { URL.revokeObjectURL(url); reject(new Error('视频无法识别，请重新选择')); }; probe.src = url;
+      });
+      if (!Number.isFinite(duration) || duration <= 0 || duration > 60) throw new Error('视频时长需为 1 至 60 秒');
+      const dataUrl = await new Promise<string>((resolve, reject) => { const reader = new FileReader(); reader.onload = () => resolve(String(reader.result)); reader.onerror = () => reject(new Error('读取视频失败')); reader.readAsDataURL(file); });
+      const encoded = dataUrl.match(/^data:(video\/(?:mp4|webm|quicktime));base64,(.+)$/);
+      if (!encoded) throw new Error('视频处理失败');
+      const [, mime, data] = encoded;
+      const temp: ChatMessage = { id: tempId, address: current.me?.address, nickname: current.me?.nickname, avatar: current.me?.avatar, body: '[视频]', kind: 'video', createdAt: Date.now(), pending: true };
+      const withTemp = [...messagesRef.current, temp]; messagesRef.current = withTemp; setMessages(withTemp); requestAnimationFrame(scrollToBottom);
+      await ensureSession(); if (scopeRef.current !== scope) return;
+      const result = await api<{ message: CommunityMessage }>(path('messages', target), { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ video: { mime, data }, clientId }) });
+      if (scopeRef.current !== scope || !(Number(result.message?.id) > 0)) return;
+      commitMessage(result.message, tempId, clientId); queueMarkRead();
+    } catch (caught) {
+      if (scopeRef.current === scope) { messagesRef.current = messagesRef.current.filter(message => message.id !== tempId); setMessages(messagesRef.current); toast.error(caught instanceof Error ? caught.message : '视频发送失败，请重试'); }
+    } finally { setVideoSending(false); if (videoInputRef.current) videoInputRef.current.value = ''; }
   }
 
   async function grabPacket(packetId: string) {
@@ -866,9 +903,7 @@ export default function CommunityPage() {
                   && Number(message.createdAt) - Number(previous.createdAt) < 180_000;
                 return <Fragment key={message.id}>
                   {(!index || Number(message.createdAt) - Number(messages[index - 1].createdAt) > 300_000) && <div className="sx-message-time">{fmtTime(message.createdAt)}</div>}
-                  {message.kind === 'red_packet' && message.packet && !message.deleted
-                    ? <PacketRow message={message} onOpen={() => openPacket(message)} />
-                    : <MessageRow message={message} group={group} isAdmin={Boolean(overview.isAdmin)} onDelete={() => void deleteMessage(message.id)} onRetry={() => retryText(message)} compact={compact} />}
+                  <MessageRow message={message} group={group} isAdmin={Boolean(overview.isAdmin)} onDelete={() => void deleteMessage(message.id)} onRetry={() => retryText(message)} compact={compact} />
                 </Fragment>;
               }} />}
           </div>
@@ -878,7 +913,7 @@ export default function CommunityPage() {
           {!overview?.authenticated
             ? <div className="sx-chat-gate"><span>连接钱包，加入大家的聊天</span><button type="button" className="sx-chat-primary" onClick={() => connectWallet()}>连接钱包</button></div>
             : <>
-              <div className="sx-composer-tools"><div className="sx-emoji-anchor"><button type="button" className="sx-icon-button" aria-label="选择表情" aria-expanded={emojiOpen} disabled={blocked} onClick={() => setEmojiOpen(!emojiOpen)}><Smile size={21} /></button>{emojiOpen && <div className="sx-emoji-picker" role="group" aria-label="表情">{emojis.map(emoji => <button type="button" key={emoji} aria-label={`插入${emoji}`} onClick={() => { const input = inputRef.current, start = input?.selectionStart ?? draft.length, end = input?.selectionEnd ?? draft.length; setDraft((draft.slice(0, start) + emoji + draft.slice(end)).slice(0, 500)); setEmojiOpen(false); requestAnimationFrame(() => { input?.focus(); input?.setSelectionRange(start + emoji.length, start + emoji.length); }); }}>{emoji}</button>)}</div>}</div><button type="button" className="sx-icon-button" aria-label="发送图片" disabled={blocked || imageSending} onClick={() => imageInputRef.current?.click()}>{imageSending ? <LoaderCircle size={19} className="sx-spin" /> : <ImagePlus size={21} />}</button><input ref={imageInputRef} type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={event => { const file = event.target.files?.[0]; event.target.value = ''; void pickImage(file); }} /><button type="button" className="sx-red-packet-button" onClick={openPacketModal} disabled={blocked}><Gift size={19} />发红包</button><span>{overview.me?.nickname || shortAddress(overview.me?.address)}</span></div>
+              <div className="sx-composer-tools"><div className="sx-emoji-anchor"><button type="button" className="sx-icon-button" aria-label="选择表情" aria-expanded={emojiOpen} disabled={blocked} onClick={() => setEmojiOpen(!emojiOpen)}><Smile size={21} /></button>{emojiOpen && <div className="sx-emoji-picker" role="group" aria-label="表情">{emojis.map(emoji => <button type="button" key={emoji} aria-label={`插入${emoji}`} onClick={() => { const input = inputRef.current, start = input?.selectionStart ?? draft.length, end = input?.selectionEnd ?? draft.length; setDraft((draft.slice(0, start) + emoji + draft.slice(end)).slice(0, 500)); setEmojiOpen(false); requestAnimationFrame(() => { input?.focus(); input?.setSelectionRange(start + emoji.length, start + emoji.length); }); }}>{emoji}</button>)}</div>}</div><button type="button" className="sx-icon-button" aria-label="发送图片" disabled={blocked || imageSending || videoSending} onClick={() => imageInputRef.current?.click()}>{imageSending ? <LoaderCircle size={19} className="sx-spin" /> : <ImagePlus size={21} />}</button><input ref={imageInputRef} type="file" accept="image/png,image/jpeg,image/webp" hidden onChange={event => { const file = event.target.files?.[0]; event.target.value = ''; void pickImage(file); }} /><button type="button" className="sx-icon-button" aria-label="发送视频" disabled={blocked || imageSending || videoSending} onClick={() => videoInputRef.current?.click()}>{videoSending ? <LoaderCircle size={19} className="sx-spin" /> : <Video size={21} />}</button><input ref={videoInputRef} type="file" accept="video/mp4,video/webm,video/quicktime" hidden onChange={event => { const file = event.target.files?.[0]; event.target.value = ''; void pickVideo(file); }} /><span>{overview.me?.nickname || shortAddress(overview.me?.address)}</span></div>
               <textarea ref={inputRef} rows={2} maxLength={500} aria-label="消息内容" placeholder={composerHint} disabled={blocked} value={draft} onChange={event => setDraft(event.target.value)} onCompositionStart={() => { composing.current = true; }} onCompositionEnd={() => { composing.current = false; }} onKeyDown={event => { if (event.key === 'Escape') setEmojiOpen(false); if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && !composing.current && event.keyCode !== 229) { event.preventDefault(); void send(); } }} />
               <div className="sx-composer-bottom"><span><span className="sx-keyboard-hint">Enter 发送 · Shift + Enter 换行 · 禁止发送链接</span>{draft.length > 400 && <span>{draft.length}/500</span>}</span><button type="button" className="sx-chat-primary" disabled={sending || !draft.trim() || blocked} onClick={() => void send()}>{sending ? <LoaderCircle size={15} className="sx-spin" /> : <Send size={15} />}{sending ? '发送中' : '发送'}</button></div>
             </>}
@@ -902,30 +937,8 @@ export default function CommunityPage() {
       <label>禁言时长<div className="sx-amount-input"><input aria-label="禁言时长（小时）" type="number" min="1" max="720" step="1" required value={muteForm.hours} onChange={event => setMuteForm({ ...muteForm, hours: event.target.value })} /><span>小时</span></div></label>
       <div className="sx-mute-presets" role="group" aria-label="快捷禁言时长">{MUTE_PRESETS.map(hours => <button key={hours} type="button" aria-pressed={Number(muteForm.hours) === hours} onClick={() => setMuteForm({ ...muteForm, hours: String(hours) })}>{muteHoursText(hours)}</button>)}</div>
       <label>禁言原因 <small>选填</small><input maxLength={80} placeholder="例如：刷屏、广告" value={muteForm.reason} onChange={event => setMuteForm({ ...muteForm, reason: event.target.value })} /></label>
-      <p className="sx-form-hint">最长 30 天，禁言期间无法发言和发红包，可随时手动解禁。</p>
+      <p className="sx-form-hint">最长 30 天，禁言期间无法发言，可随时手动解禁。</p>
       <button type="submit" className="sx-chat-primary" disabled={muteBusy}>{muteBusy ? '处理中…' : '确认禁言'}</button>
     </form></DialogContent></Dialog>
-  <Dialog open={packetOpen} onOpenChange={open => { if (!packetBusy) setPacketOpen(open); }}><DialogContent className="sx-chat-dialog sx-send-packet-dialog"><DialogTitle>发红包</DialogTitle><DialogDescription>给 {groupName} 的朋友送一份心意</DialogDescription>
-    <form className="sx-chat-form" onSubmit={event => void submitPacket(event)}>
-      <div className="sx-send-packet-preview"><img src={packetArt(packetForm.asset)} alt={`${assetName(packetForm.asset)}红包预览`} /><div><small>一份心意，一起分享</small><strong>{packetForm.greeting || '恭喜发财，大吉大利'}</strong><span>{assetName(packetForm.asset)} · {packetForm.algorithm === 'random' ? '拼手气红包' : '普通红包'}</span></div></div>
-      <div className="sx-asset-options" role="group" aria-label="红包币种">{policy.map(item => <button type="button" key={item.asset} aria-pressed={packetForm.asset === item.asset} onClick={() => setPacketForm({ ...packetForm, asset: item.asset })}><img src={assetLogo(item.asset)} alt="" />{assetName(item.asset)}{packetForm.asset === item.asset && <Check size={14} />}</button>)}</div>
-      <div className="sx-packet-algorithms" role="group" aria-label="分配方式"><button type="button" aria-pressed={packetForm.algorithm === 'random'} onClick={() => setPacketForm({ ...packetForm, algorithm: 'random' })}>拼手气红包</button><button type="button" aria-pressed={packetForm.algorithm === 'equal'} onClick={() => setPacketForm({ ...packetForm, algorithm: 'equal' })}>普通红包 · 均分</button></div>
-      <div className="sx-form-columns"><label>总金额<div className="sx-amount-input"><input aria-label="红包总金额" inputMode="decimal" pattern="[0-9]+([.][0-9]+)?" title="请输入大于零的金额" placeholder="0.00" autoComplete="off" required value={packetForm.total} onChange={event => setPacketForm({ ...packetForm, total: event.target.value })} /><span>{assetName(packetForm.asset)}</span></div></label><label>红包个数<div className="sx-amount-input"><input aria-label="红包个数" type="number" min="1" max="100" step="1" required value={packetForm.count} onChange={event => setPacketForm({ ...packetForm, count: event.target.value })} /><span>个</span></div></label></div>
-      <label>祝福语<input maxLength={50} placeholder="恭喜发财，大吉大利" value={packetForm.greeting} onChange={event => setPacketForm({ ...packetForm, greeting: event.target.value })} /></label>
-      <p className="sx-form-hint">{policyItem ? `单笔上限 ${policyItem.singleMax} ${assetName(policyItem.asset)} · 每份至少 ${policyItem.minPerShare} ${assetName(policyItem.asset)} · 每日上限 ${policyItem.dailyMax} ${assetName(policyItem.asset)}` : ''}</p>
-      {packetError && <p className="sx-form-error" role="alert">{packetError}</p>}
-      <button type="submit" className="sx-packet-submit" disabled={packetBusy}>{packetBusy ? <><LoaderCircle size={17} className="sx-spin" />发送中…</> : <><Gift size={17} />塞钱进红包</>}</button>
-    </form>
-  </DialogContent></Dialog>
-  <Dialog open={Boolean(selectedPacketId)} onOpenChange={open => { if (!open && !busyPacket) { setSelectedPacketId(''); detailRequest.current += 1; } }}><DialogContent className="sx-chat-dialog sx-open-packet-dialog">
-    <div className="sx-packet-hero"><CommunityAvatar className="sx-packet-sender-avatar" nickname={selectedMessage?.nickname} src={selectedMessage?.avatar} /><DialogTitle>{selectedMessage?.nickname || shortAddress(selectedMessage?.address) || '群成员'}的红包</DialogTitle><DialogDescription>{selectedPacket?.greeting || '恭喜发财，大吉大利'}</DialogDescription><img className={'sx-opening-packet-art' + (busyPacket ? ' is-opening' : '')} src={packetArt(selectedPacket?.asset)} alt={`${assetName(selectedPacket?.asset)}红包`} />
-      {selectedPacket?.grabbed ? <div className="sx-claim-result"><strong>{selectedPacket.claimAmount}</strong><span>{assetName(selectedPacket.asset)}</span><small>已存入你的账户余额</small></div> : <>
-        {packetDetail && selectedPacket?.status === 'active' && !packetExpired(selectedPacket) && !selectedPacket.mine && overview?.authenticated && <button type="button" className="sx-packet-open-button" disabled={Boolean(busyPacket) || detailLoading} onClick={() => void grabPacket(selectedPacket.id)} aria-label="拆开红包">{busyPacket ? <LoaderCircle className="sx-spin" size={26} /> : '开'}</button>}
-        {selectedPacket && <p className="sx-packet-hero-status">{packetExpired(selectedPacket) ? '红包已过期，未领取金额退回原账户' : selectedPacket.status === 'finished' ? '手慢了，红包已领完' : selectedPacket.mine ? '你发出的红包，等待朋友领取' : !overview?.authenticated ? '连接并验证钱包后可领取' : detailLoading ? '正在打开红包…' : detailError ? '暂时无法打开红包' : '好运正在等你'}</p>}
-        {!overview?.authenticated && <button type="button" className="sx-chat-primary" onClick={() => connectWallet()}>连接钱包</button>}
-      </>}
-    </div>
-    <div className="sx-packet-details">{detailError && <div className="sx-form-error" role="alert">{detailError}<button type="button" disabled={detailLoading} onClick={() => void loadPacketDetail(selectedPacketId)}>刷新详情</button></div>}{packetDetail ? <><div className="sx-claim-summary"><span>已领取 {Math.max(0, Number(packetDetail.packet.shareCount || 0) - Number(packetDetail.packet.remainingCount || 0))}/{packetDetail.packet.shareCount} 个</span><span>{packetDetail.packet.claimedTotal || '0'} / {packetDetail.packet.total} {assetName(packetDetail.packet.asset)}</span></div><div className="sx-claim-list">{packetDetail.claims.length ? packetDetail.claims.map(claim => <div className="sx-claim-row" key={claim.address}><div className="sx-avatar small">{firstChar(claim.nickname || shortAddress(claim.address))}</div><div><strong>{claim.nickname || shortAddress(claim.address)}{isMine(claim.address) && <small>我</small>}</strong><time>{fmtTime(claim.claimedAt)}</time></div><b>{claim.amount}<small>{assetName(packetDetail.packet.asset)}</small></b></div>) : <p className="sx-no-claims">还没有人领取，等待一份好运。</p>}</div></> : detailLoading && <p className="sx-form-hint">正在加载领取记录…</p>}</div>
-  </DialogContent></Dialog>
   </div>;
 }

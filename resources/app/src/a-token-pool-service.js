@@ -1,10 +1,10 @@
 import { formatUnits } from 'ethers';
 import { A_TOKEN_DECIMALS, USDT_DECIMALS } from './a-token-service.js';
-import { BUY_FEE_BPS } from './a-token-shareholder-service.js';
 
 // SVX池报价服务：仅供交易页市价单的费用/到账预估（只读，不执行交易）。
 // 实际买卖一律走挂单撮合（order-service），历史 AMM 即时买卖已移除。
 const BPS = 10000n;
+const BUY_FEE_BPS = 0n; // 买入 0 手续费（原股东服务常量，玩法下线后就地定义）
 
 export function createATokenPoolService({ aTokenService, sellFeeProfile = null }) {
   // 报价（不执行）：side='buy' 传入 USDT 数量；side='sell' 传入 A 数量

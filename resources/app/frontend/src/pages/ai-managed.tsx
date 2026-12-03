@@ -169,12 +169,9 @@ export default function AiManagedPage() {
   }, []);
 
   function unlockVip() {
-    const text = isRenew
-      ? `销毁 ${state.unlockCostA || '100'} SVX，续费 ${state.unlockDays || 30} 天量化权益（永久销毁，不返还）；权益期内加入量化不再重复销毁 SVX。`
-      : `销毁 ${state.unlockCostA || '100'} SVX，开通 ${state.unlockDays || 30} 天量化权益（永久销毁，不返还）；到期后需再次销毁才能继续量化。`;
-    void run(isRenew ? '续费 VIP 量化权益' : '开通 VIP 量化权益', text, async () => {
+    void run(isRenew ? '续费量化权益' : '开质量化权益', '免费开通量化权益，不扣除任何资产。', async () => {
       await post('ai-managed/unlock', {});
-      return isRenew ? 'VIP 续费成功，30 天权益已生效' : 'VIP 开通成功，现在可以设置金额开始量化了';
+      return isRenew ? '量化权益续费成功' : '量化权益已开通，现在可以设置金额开始量化了';
     });
   }
 
@@ -183,14 +180,8 @@ export default function AiManagedPage() {
     if (!value || value <= 0n) { toast.error('请输入量化金额'); return; }
     const min = parseAmount(state.minPrincipal || '100') ?? 100_000_000n;
     if (value < min) { toast.error(`量化金额最低 ${state.minPrincipal || '100'} USDT`); return; }
-    if (!vip) {
-      toast.error(expired
-        ? 'VIP 量化权益已到期，请先点击「续费 VIP」销毁 SVX 续费'
-        : '请先点击上方「开通 VIP」销毁 SVX 开通 30 天权益，开通后即可量化');
-      return;
-    }
     void run('确认加入量化',
-      `量化金额 ${amount.trim()} USDT；VIP 权益有效中，剩余 ${state.unlockDaysLeft ?? 0} 天，量化不重复销毁 SVX；月化收益 15%-20%（随机浮动）；停止量化后本金 24 小时全额到账，不扣罚金。`,
+      `量化金额 ${amount.trim()} USDT；月化收益 15%-20%（随机浮动）；停止量化后本金 24 小时全额到账，不扣罚金。`,
       async () => {
         await post('ai-managed/start', { amount: amount.trim() });
         setAmount('');
@@ -223,10 +214,10 @@ export default function AiManagedPage() {
   </div>;
 
   const vipDesc = vip
-    ? <>👑 已开通 VIP，剩余 <b style={{ color: '#0e9c88' }}>{state.unlockDaysLeft ?? 0} 天</b>{day(state.unlockExpiresAt) ? `，有效期至 ${day(state.unlockExpiresAt)}` : ''}；权益期内量化不重复销毁 SVX，到期后需续费才能继续量化。</>
+    ? <>👑 量化权益有效中，剩余 <b style={{ color: '#0e9c88' }}>{state.unlockDaysLeft ?? 0} 天</b>{day(state.unlockExpiresAt) ? `，有效期至 ${day(state.unlockExpiresAt)}` : ''}。</>
     : expired
-      ? <>VIP 已于 <b style={{ color: '#c62a37' }}>{day(state.unlockExpiresAt)}</b> 到期：销毁 <b style={{ color: '#a8700a' }}>{state.unlockCostA || '100'} SVX</b> 续费 <b>{state.unlockDays || 30} 天</b>（永久销毁，不返还），续费后即可继续量化。</>
-      : <>开通 VIP 后才能开始量化：销毁 <b style={{ color: '#a8700a' }}>{state.unlockCostA || '100'} SVX</b> 开通 <b>{state.unlockDays || 30} 天</b>权益（永久销毁，不返还），到期后续费重新销毁 {state.unlockCostA || '100'} SVX。</>;
+      ? <>量化权益已于 <b style={{ color: '#c62a37' }}>{day(state.unlockExpiresAt)}</b> 到期，点击右侧按钮免费续期。</>
+      : <>量化权益免费开通，不扣除任何资产。</>;
 
   return <main className="aim-page">
     {dialog}
@@ -255,10 +246,9 @@ export default function AiManagedPage() {
           <div className="aim-vip-body">
             <b>{vip ? 'VIP 量化权益 · 有效中' : expired ? 'VIP 量化权益 · 已到期' : '量化 VIP 权益'}</b>
             <span>{vipDesc}</span>
-            <span style={{ color: '#4d2ab0', fontWeight: 700 }}>SVX 余额 {money(state.aixBalance)} SVX</span>
           </div>
           <button className="aim-vip-btn" type="button" disabled={vip || busy} onClick={unlockVip}>
-            {vip ? 'VIP 有效中' : expired ? `续费 VIP · 销毁 ${state.unlockCostA || '100'} SVX` : `开通 VIP · 销毁 ${state.unlockCostA || '100'} SVX`}
+            {vip ? '权益有效中' : expired ? '免费续期' : '免费开通'}
           </button>
         </div>
         <div className="aim-amount-block">
